@@ -1,0 +1,1429 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local InsertService = game:GetService("InsertService")
+local MarketplaceService = game:GetService("MarketplaceService")
+local AssetService = game:GetService("AssetService")
+local UserInputService = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
+local CoreGui = game:GetService("CoreGui")
+
+local player = Players.LocalPlayer
+local camera = workspace.CurrentCamera
+
+-- ==========================================
+-- DEFAULT CATALOG
+-- ==========================================
+local Catalog = {
+    Accessories = {
+        {Name = "Frozen Horns of the Frigid Planes", ID = 74891470},
+        {Name = "Fiery Horns of the Netherworld", ID = 215718515},
+        {Name = "Poisoned Horns of the Toxic Wasteland", ID = 1744060292},
+        {Name = "Dominus Empyreus", ID = 21070012},
+        {Name = "Dominus Frigidus", ID = 48545806},
+        {Name = "Valkyrie Helm", ID = 1365767},
+        {Name = "Violet Valkyrie", ID = 1402432199},
+        {Name = "Clockwork Shades", ID = 11748356},
+        {Name = "Blackvalk", ID = 124730194},
+    },
+    Gears = {
+        {Name = "Rainbow Periastron Omega", ID = 168141301},
+        {Name = "Crimson Periastron Mu", ID = 99119240},
+        {Name = "Chartreuse Periastron Gamma", ID = 80661504},
+        {Name = "Azure Periastron Alpha", ID = 69499437},
+        {Name = "Darkheart", ID = 16895215},
+        {Name = "Venomshank", ID = 68539623},
+        {Name = "Ghostwalker", ID = 37816777},
+        {Name = "Rainbow Magic Carpet", ID = 225921000},
+        {Name = "Gravity Coil", ID = 16688968},
+        {Name = "Speed Coil", ID = 99119158},
+    },
+    Special = {
+        {Name = "Korblox Right Leg (R6)", Key = "Korblox"},
+        {Name = "Headless Head (R6)", Key = "Headless"},
+    },
+    Clothing = {
+        {Name = "Black Adidas Hoodie (Shirt)", ID = 144076358},
+        {Name = "Black Jeans (Pants)", ID = 144076760},
+        {Name = "White Aesthetic Shirt", ID = 4047884046},
+        {Name = "Black Ripped Jeans", ID = 398633812},
+    }
+}
+
+-- ==========================================
+-- SETTINGS & STORAGE
+-- ==========================================
+local SETTINGS_FILE = "VisualAvatarHub_Settings.json"
+local CUSTOM_ITEMS_FILE = "VisualAvatarHub_CustomItems.json"
+local CustomItemsList = {}
+local ToggleKeybind = Enum.KeyCode.L
+local isBindingKey = false
+
+local hasFileSupport = (writefile ~= nil and readfile ~= nil and isfile ~= nil and listfiles ~= nil and makefolder ~= nil)
+
+local function saveSettingsToDisk()
+    if not hasFileSupport then return end
+    pcall(function()
+        writefile(SETTINGS_FILE, HttpService:JSONEncode({
+            ToggleKey = ToggleKeybind.Name
+        }))
+    end)
+end
+
+local function loadSettingsFromDisk()
+    if not hasFileSupport or not isfile(SETTINGS_FILE) then return end
+    pcall(function()
+        local raw = readfile(SETTINGS_FILE)
+        local decoded = HttpService:JSONDecode(raw)
+        if type(decoded) == "table" and decoded.ToggleKey then
+            local key = Enum.KeyCode[decoded.ToggleKey]
+            if key then
+                ToggleKeybind = key
+            end
+        end
+    end)
+end
+
+loadSettingsFromDisk()
+
+local function saveCustomItemsToDisk()
+    if not hasFileSupport then return end
+    pcall(function()
+        writefile(CUSTOM_ITEMS_FILE, HttpService:JSONEncode(CustomItemsList))
+    end)
+end
+
+local function loadCustomItemsFromDisk()
+    if not hasFileSupport or not isfile(CUSTOM_ITEMS_FILE) then return end
+    pcall(function()
+        local raw = readfile(CUSTOM_ITEMS_FILE)
+        local decoded = HttpService:JSONDecode(raw)
+        if type(decoded) == "table" then
+            CustomItemsList = decoded
+        end
+    end)
+end
+
+loadCustomItemsFromDisk()
+
+local renderTab
+
+local function addOrUpdateCustomItemAsync(id, itemType, customName)
+    for _, item in ipairs(CustomItemsList) do
+        if item.ID == id then return end
+    end
+
+    local entry = {
+        Name = customName or ("Loading #" .. tostring(id) .. "..."),
+        ID = id,
+        Type = itemType
+    }
+    table.insert(CustomItemsList, 1, entry)
+    saveCustomItemsToDisk()
+
+    if not customName then
+        task.spawn(function()
+            local ok, info = pcall(function()
+                return MarketplaceService:GetProductInfo(id)
+            end)
+            if ok and info and info.Name then
+                entry.Name = info.Name
+            else
+                entry.Name = "Item #" .. tostring(id)
+            end
+            saveCustomItemsToDisk()
+            if renderTab then renderTab() end
+        end)
+    end
+end
+
+local function removeCustomItem(id)
+    for i, item in ipairs(CustomItemsList) do
+        if item.ID == id then
+            table.remove(CustomItemsList, i)
+            break
+        end
+    end
+    saveCustomItemsToDisk()
+end
+
+-- ==========================================
+-- LOADOUT STATE & ORIGINAL BACKUP
+-- ==========================================
+local ActiveLoadout = {
+    Accessories = {},
+    AccessoryOffsets = {},
+    Gears = {},
+    BodyParts = {},
+    Face = nil,
+    Shirt = nil,
+    Pants = nil,
+    Korblox = false,
+    Headless = false
+}
+
+local OriginalBodyBackup = {
+    CharacterMeshes = {},
+    R15Meshes = {},
+    HeadMesh = nil,
+    HeadTransparency = 0,
+    FaceTexture = nil,
+    HadFace = false,
+    SavedSurfaceAppearances = {}
+}
+
+local AssetCache = {}
+local LoadingAssets = {}
+local RenderedAccessories = {}
+local rebuildLoadout
+
+local function saveOriginalBodyBackup(character)
+    table.clear(OriginalBodyBackup.CharacterMeshes)
+    table.clear(OriginalBodyBackup.R15Meshes)
+    table.clear(OriginalBodyBackup.SavedSurfaceAppearances)
+    OriginalBodyBackup.HeadMesh = nil
+    OriginalBodyBackup.FaceTexture = nil
+    OriginalBodyBackup.HadFace = false
+
+    for _, child in ipairs(character:GetChildren()) do
+        if child:IsA("CharacterMesh") then
+            table.insert(OriginalBodyBackup.CharacterMeshes, child:Clone())
+        elseif child:IsA("MeshPart") then
+            OriginalBodyBackup.R15Meshes[child.Name] = child:Clone()
+        end
+    end
+
+    local head = character:FindFirstChild("Head")
+    if head then
+        OriginalBodyBackup.HeadTransparency = head.Transparency
+        local hm = head:FindFirstChildOfClass("SpecialMesh")
+        if hm then
+            OriginalBodyBackup.HeadMesh = hm:Clone()
+        end
+        local face = head:FindFirstChild("face") or head:FindFirstChildOfClass("Decal")
+        if face then
+            OriginalBodyBackup.HadFace = true
+            OriginalBodyBackup.FaceTexture = face.Texture
+        end
+        for _, child in ipairs(head:GetChildren()) do
+            if child:IsA("SurfaceAppearance") then
+                table.insert(OriginalBodyBackup.SavedSurfaceAppearances, child:Clone())
+            end
+        end
+    end
+end
+
+local function getAssetAsync(id, onLoaded)
+    id = tonumber(id)
+    if not id then return nil end
+    if AssetCache[id] then
+        if onLoaded then onLoaded(AssetCache[id]) end
+        return AssetCache[id]
+    end
+
+    if LoadingAssets[id] then return nil end
+    LoadingAssets[id] = true
+
+    task.spawn(function()
+        local ok, asset = pcall(function()
+            return InsertService:LoadLocalAsset("rbxassetid://" .. tostring(id))
+        end)
+        LoadingAssets[id] = nil
+        if ok and asset then
+            AssetCache[id] = asset
+            if onLoaded then onLoaded(asset) end
+            if rebuildLoadout then rebuildLoadout() end
+            if renderTab then renderTab() end
+        else
+            if onLoaded then onLoaded(nil) end
+        end
+    end)
+
+    return nil
+end
+
+local function clearRenderedAccessories()
+    for _, data in ipairs(RenderedAccessories) do
+        if data.part then data.part:Destroy() end
+    end
+    table.clear(RenderedAccessories)
+
+    for _, obj in ipairs(camera:GetChildren()) do
+        if obj.Name == "HubVisualAcc" then
+            obj:Destroy()
+        end
+    end
+end
+
+-- ==========================================
+-- DIRECT SPECIALMESH ENGINE (КАК KORBLOX & HEADLESS)
+-- ==========================================
+local BodyPartEnumToR6Name = {
+    [Enum.BodyPart.Head] = "Head",
+    [Enum.BodyPart.Torso] = "Torso",
+    [Enum.BodyPart.LeftArm] = "Left Arm",
+    [Enum.BodyPart.RightArm] = "Right Arm",
+    [Enum.BodyPart.LeftLeg] = "Left Leg",
+    [Enum.BodyPart.RightLeg] = "Right Leg",
+}
+
+local NameToR6Part = {
+    ["head"] = "Head",
+    ["torso"] = "Torso",
+    ["uppertorso"] = "Torso",
+    ["lowertorso"] = "Torso",
+    ["left arm"] = "Left Arm",
+    ["leftarm"] = "Left Arm",
+    ["leftupperarm"] = "Left Arm",
+    ["leftlowerarm"] = "Left Arm",
+    ["lefthand"] = "Left Arm",
+    ["right arm"] = "Right Arm",
+    ["rightarm"] = "Right Arm",
+    ["rightupperarm"] = "Right Arm",
+    ["rightlowerarm"] = "Right Arm",
+    ["righthand"] = "Right Arm",
+    ["left leg"] = "Left Leg",
+    ["leftleg"] = "Left Leg",
+    ["leftupperleg"] = "Left Leg",
+    ["leftlowerleg"] = "Left Leg",
+    ["leftfoot"] = "Left Leg",
+    ["right leg"] = "Right Leg",
+    ["rightleg"] = "Right Leg",
+    ["rightupperleg"] = "Right Leg",
+    ["rightlowerleg"] = "Right Leg",
+    ["rightfoot"] = "Right Leg",
+}
+
+local function formatAssetId(val)
+    if not val or val == 0 or val == "" then return "" end
+    local str = tostring(val)
+    if str:find("rbxassetid://") or str:find("http") then
+        return str
+    end
+    return "rbxassetid://" .. str
+end
+
+local function applyDirectSpecialMesh(character, partName, meshId, textureId, scale)
+    local part = character:FindFirstChild(partName)
+    if not part or not part:IsA("BasePart") then return end
+
+    for _, v in ipairs(part:GetChildren()) do
+        if v:IsA("SpecialMesh") or v:IsA("CharacterMesh") then
+            v:Destroy()
+        end
+    end
+
+    for enumVal, name in pairs(BodyPartEnumToR6Name) do
+        if name == partName then
+for _, cm in ipairs(character:GetChildren()) do
+if cm:IsA("CharacterMesh") and cm.BodyPart == enumVal then
+cm:Destroy()
+end
+end
+end
+end
+local mesh = Instance.new("SpecialMesh")
+mesh.Name = "HubDirectMesh"
+mesh.MeshType = Enum.MeshType.FileMesh
+mesh.MeshId = formatAssetId(meshId)
+mesh.TextureId = formatAssetId(textureId)
+mesh.Scale = scale or Vector3.new(1, 1, 1)
+mesh.Parent = part
+end
+local function parseAndApplyBodyAsset(character, head, humanoid, obj, hintPartName)
+local objLower = obj.Name:lower()
+local detectedPart = NameToR6Part[objLower] or hintPartName
+if obj:IsA("CharacterMesh") then
+local r6Name = BodyPartEnumToR6Name[obj.BodyPart] or detectedPart
+if r6Name then
+local tex = (obj.BaseTextureId ~= 0 and obj.BaseTextureId) or (obj.OverlayTextureId ~= 0 and obj.OverlayTextureId) or 0
+applyDirectSpecialMesh(character, r6Name, obj.MeshId, tex, Vector3.new(1, 1, 1))
+end
+elseif obj:IsA("MeshPart") then
+if humanoid.RigType == Enum.HumanoidRigType.R15 then
+local target = character:FindFirstChild(obj.Name)
+if target and target:IsA("MeshPart") then
+pcall(function()
+target:ApplyMesh(obj)
+target:SetAttribute("HubModifiedR15", true)
+end)
+end
+else
+if detectedPart and obj.MeshId ~= "" then
+applyDirectSpecialMesh(character, detectedPart, obj.MeshId, obj.TextureID, Vector3.new(1, 1, 1))
+end
+end
+elseif obj:IsA("SpecialMesh") then
+if obj.MeshId ~= "" then
+local targetName = detectedPart or "Head"
+applyDirectSpecialMesh(character, targetName, obj.MeshId, obj.TextureId, obj.Scale)
+end
+elseif obj:IsA("BasePart") then
+local sm = obj:FindFirstChildOfClass("SpecialMesh")
+if sm and sm.MeshId ~= "" then
+local targetName = detectedPart or "Head"
+applyDirectSpecialMesh(character, targetName, sm.MeshId, sm.TextureId, sm.Scale)
+end
+elseif obj:IsA("Folder") or obj:IsA("Model") or obj:IsA("Configuration") then
+if objLower == "r6" and humanoid.RigType ~= Enum.HumanoidRigType.R6 then return end
+if objLower == "r15" and humanoid.RigType ~= Enum.HumanoidRigType.R15 then return end
+for _, child in ipairs(obj:GetChildren()) do
+parseAndApplyBodyAsset(character, head, humanoid, child, detectedPart)
+end
+end
+end
+local function updateAllBodyModifications(character)
+local head = character:FindFirstChild("Head")
+local humanoid = character:FindFirstChildOfClass("Humanoid")
+if not head or not humanoid then return end
+for _, part in ipairs(character:GetChildren()) do
+if part:IsA("BasePart") then
+local dm = part:FindFirstChild("HubDirectMesh")
+if dm then dm:Destroy() end
+end
+end
+for _, origCM in ipairs(OriginalBodyBackup.CharacterMeshes) do
+local exists = false
+for _, child in ipairs(character:GetChildren()) do
+if child:IsA("CharacterMesh") and child.BodyPart == origCM.BodyPart then
+exists = true
+break
+end
+end
+if not exists then
+origCM:Clone().Parent = character
+end
+end
+for _, child in ipairs(character:GetChildren()) do
+if child:IsA("MeshPart") and child:GetAttribute("HubModifiedR15") then
+local origPart = OriginalBodyBackup.R15Meshes[child.Name]
+if origPart then
+pcall(function() child:ApplyMesh(origPart) end)
+end
+child:SetAttribute("HubModifiedR15", nil)
+end
+end
+head.Transparency = OriginalBodyBackup.HeadTransparency
+if OriginalBodyBackup.HeadMesh and not head:IsA("MeshPart") then
+local hm = head:FindFirstChildOfClass("SpecialMesh")
+if not hm then
+OriginalBodyBackup.HeadMesh:Clone().Parent = head
+else
+hm.MeshId = OriginalBodyBackup.HeadMesh.MeshId
+hm.TextureId = OriginalBodyBackup.HeadMesh.TextureId
+hm.Scale = OriginalBodyBackup.HeadMesh.Scale
+end
+end
+for id, enabled in pairs(ActiveLoadout.BodyParts) do
+if enabled then
+local asset = getAssetAsync(id)
+if asset then
+parseAndApplyBodyAsset(character, head, humanoid, asset, nil)
+end
+end
+end
+if ActiveLoadout.Korblox then
+applyDirectSpecialMesh(character, "Right Leg", "101851696", "101851254", Vector3.new(1, 1, 1))
+end
+if ActiveLoadout.Face then
+local faceAsset = getAssetAsync(ActiveLoadout.Face)
+if faceAsset and faceAsset:IsA("Decal") then
+for _, child in ipairs(head:GetChildren()) do
+if child:IsA("SurfaceAppearance") or child:IsA("Decal") then
+child:Destroy()
+end
+end
+local newFace = Instance.new("Decal")
+newFace.Name = "face"
+newFace.Face = Enum.NormalId.Front
+newFace.Texture = faceAsset.Texture
+newFace.Parent = head
+end
+else
+local curFace = head:FindFirstChild("face") or head:FindFirstChildOfClass("Decal")
+if OriginalBodyBackup.HadFace and OriginalBodyBackup.FaceTexture then
+if curFace then
+curFace.Texture = OriginalBodyBackup.FaceTexture
+else
+local f = Instance.new("Decal")
+f.Name = "face"
+f.Face = Enum.NormalId.Front
+f.Texture = OriginalBodyBackup.FaceTexture
+f.Parent = head
+end
+else
+if curFace then curFace:Destroy() end
+end
+if #OriginalBodyBackup.SavedSurfaceAppearances > 0 and not head:FindFirstChildOfClass("SurfaceAppearance") then
+for _, sa in ipairs(OriginalBodyBackup.SavedSurfaceAppearances) do
+sa:Clone().Parent = head
+end
+end
+end
+if ActiveLoadout.Headless then
+head.Transparency = 1
+head.CanCollide = false
+local face = head:FindFirstChildOfClass("Decal")
+if face then face:Destroy() end
+applyDirectSpecialMesh(character, "Head", "1095708", "", Vector3.new(0.001, 0.001, 0.001))
+end
+end
+local function updateClothingState(character)
+for _, child in ipairs(character:GetChildren()) do
+if child.Name == "HubCustomShirt" or child.Name == "HubCustomPants" then
+child:Destroy()
+end
+end
+local origShirt = character:FindFirstChildOfClass("Shirt")
+if ActiveLoadout.Shirt then
+local asset = getAssetAsync(ActiveLoadout.Shirt)
+if asset and asset:IsA("Shirt") then
+if origShirt then
+if origShirt:GetAttribute("OrigTemplate") == nil then
+origShirt:SetAttribute("OrigTemplate", origShirt.ShirtTemplate)
+end
+origShirt.ShirtTemplate = asset.ShirtTemplate
+else
+local newS = Instance.new("Shirt")
+newS.Name = "HubCustomShirt"
+newS.ShirtTemplate = asset.ShirtTemplate
+newS.Parent = character
+end
+end
+else
+if origShirt and origShirt:GetAttribute("OrigTemplate") ~= nil then
+origShirt.ShirtTemplate = origShirt:GetAttribute("OrigTemplate")
+origShirt:SetAttribute("OrigTemplate", nil)
+end
+end
+local origPants = character:FindFirstChildOfClass("Pants")
+if ActiveLoadout.Pants then
+local asset = getAssetAsync(ActiveLoadout.Pants)
+if asset and asset:IsA("Pants") then
+if origPants then
+if origPants:GetAttribute("OrigTemplate") == nil then
+origPants:SetAttribute("OrigTemplate", origPants.PantsTemplate)
+end
+origPants.PantsTemplate = asset.PantsTemplate
+else
+local newP = Instance.new("Pants")
+newP.Name = "HubCustomPants"
+newP.PantsTemplate = asset.PantsTemplate
+newP.Parent = character
+end
+end
+else
+if origPants and origPants:GetAttribute("OrigTemplate") ~= nil then
+origPants.PantsTemplate = origPants:GetAttribute("OrigTemplate")
+origPants:SetAttribute("OrigTemplate", nil)
+end
+end
+end
+local function updateGearsState(character)
+local backpack = player:FindFirstChildOfClass("Backpack")
+if backpack then
+for _, tool in ipairs(backpack:GetChildren()) do
+if tool:IsA("Tool") and tool:GetAttribute("HubGear") then
+tool:Destroy()
+end
+end
+end
+for _, tool in ipairs(character:GetChildren()) do
+if tool:IsA("Tool") and tool:GetAttribute("HubGear") then
+tool:Destroy()
+end
+end
+if not backpack then return end
+for id, enabled in pairs(ActiveLoadout.Gears) do
+if enabled then
+local asset = getAssetAsync(id)
+if asset and asset:IsA("Tool") then
+local gearClone = asset:Clone()
+gearClone:SetAttribute("HubGear", true)
+for _, desc in ipairs(gearClone:GetDescendants()) do
+if desc:IsA("BasePart") then
+desc.Anchored = false
+desc.CanCollide = false
+desc.Massless = true
+end
+end
+gearClone.Parent = backpack
+end
+end
+end
+end
+local function applyAccessoryObject(character, humanoid, obj, itemId)
+if obj:IsA("Accessory") or obj:IsA("Hat") then
+local handle = obj:FindFirstChild("Handle")
+if handle then
+local clone = handle:Clone()
+clone.Name = "HubVisualAcc"
+clone.Anchored = true
+clone.CanCollide = false
+clone.CastShadow = false
+clone.Parent = camera
+local accAtt = clone:FindFirstChildOfClass("Attachment")
+local attName = accAtt and accAtt.Name or "HatAttachment"
+local offset = accAtt and accAtt.CFrame:Inverse() or CFrame.new(0, 0, 0)
+if ActiveLoadout.AccessoryOffsets[itemId] == nil then
+if attName == "HatAttachment" or attName == "HairAttachment" then
+ActiveLoadout.AccessoryOffsets[itemId] = -0.25
+else
+ActiveLoadout.AccessoryOffsets[itemId] = 0
+end
+end
+table.insert(RenderedAccessories, {
+id = itemId,
+part = clone,
+attName = attName,
+offset = offset
+})
+end
+elseif obj:IsA("Folder") or obj:IsA("Model") then
+local lowerName = obj.Name:lower()
+if lowerName == "r6" and humanoid.RigType ~= Enum.HumanoidRigType.R6 then return end
+if lowerName == "r15" and humanoid.RigType ~= Enum.HumanoidRigType.R15 then return end
+for _, child in ipairs(obj:GetChildren()) do
+applyAccessoryObject(character, humanoid, child, itemId)
+end
+end
+end
+rebuildLoadout = function()
+local char = player.Character
+if not char then return end
+local humanoid = char:FindFirstChildOfClass("Humanoid")
+if not humanoid then return end
+clearRenderedAccessories()
+for id, enabled in pairs(ActiveLoadout.Accessories) do
+if enabled then
+local asset = getAssetAsync(id)
+if asset then applyAccessoryObject(char, humanoid, asset, id) end
+end
+end
+updateAllBodyModifications(char)
+updateClothingState(char)
+updateGearsState(char)
+end
+local function findPartWithAttachment(character, attName)
+for _, part in ipairs(character:GetChildren()) do
+if part:IsA("BasePart") then
+local att = part:FindFirstChild(attName)
+if att then return part, att end
+end
+end
+return nil, nil
+end
+RunService.RenderStepped:Connect(function()
+local char = player.Character
+if not char then return end
+for _, data in ipairs(RenderedAccessories) do
+local bodyPart, bodyAtt = findPartWithAttachment(char, data.attName)
+if bodyPart and bodyAtt then
+local yVal = ActiveLoadout.AccessoryOffsets[data.id] or 0
+data.part.CFrame = (bodyPart.CFrame * bodyAtt.CFrame * CFrame.new(0, yVal, 0)) * data.offset
+data.part.Transparency = 0
+else
+data.part.Transparency = 1
+end
+end
+end)
+local function onCharacterReady(char)
+if not player:HasAppearanceLoaded() then
+player.CharacterAppearanceLoaded:Wait()
+end
+task.wait(0.25)
+saveOriginalBodyBackup(char)
+rebuildLoadout()
+end
+if player.Character then
+task.spawn(onCharacterReady, player.Character)
+end
+player.CharacterAdded:Connect(onCharacterReady)
+-- ==========================================
+-- CONFIG SYSTEM
+-- ==========================================
+local CONFIG_FOLDER = "VisualAvatarHub_Configs"
+local MemoryConfigs = {}
+if hasFileSupport and not isfolder(CONFIG_FOLDER) then
+pcall(function() makefolder(CONFIG_FOLDER) end)
+end
+local function saveConfig(name)
+name = name:gsub("[^%w_%-%s]", "")
+if name == "" then return false end
+local accStr = {}
+for k, v in pairs(ActiveLoadout.Accessories) do
+if v then accStr[tostring(k)] = true end
+end
+local offStr = {}
+for k, v in pairs(ActiveLoadout.AccessoryOffsets) do
+offStr[tostring(k)] = v
+end
+local gearStr = {}
+for k, v in pairs(ActiveLoadout.Gears) do
+if v then gearStr[tostring(k)] = true end
+end
+local bodyStr = {}
+for k, v in pairs(ActiveLoadout.BodyParts) do
+if v then bodyStr[tostring(k)] = true end
+end
+local dataToSave = {
+Accessories = accStr,
+AccessoryOffsets = offStr,
+Gears = gearStr,
+BodyParts = bodyStr,
+Face = ActiveLoadout.Face,
+Shirt = ActiveLoadout.Shirt,
+Pants = ActiveLoadout.Pants,
+Korblox = ActiveLoadout.Korblox,
+Headless = ActiveLoadout.Headless
+}
+local json = HttpService:JSONEncode(dataToSave)
+MemoryConfigs[name] = json
+if hasFileSupport then
+pcall(function()
+writefile(CONFIG_FOLDER .. "/" .. name .. ".json", json)
+end)
+end
+return true
+end
+local function loadConfig(name)
+local json = MemoryConfigs[name]
+if hasFileSupport then
+local path = CONFIG_FOLDER .. "/" .. name .. ".json"
+if isfile(path) then
+pcall(function() json = readfile(path) end)
+end
+end
+if not json then return false end
+local ok, decoded = pcall(function() return HttpService:JSONDecode(json) end)
+if not ok or not decoded then return false end
+table.clear(ActiveLoadout.Accessories)
+table.clear(ActiveLoadout.AccessoryOffsets)
+table.clear(ActiveLoadout.Gears)
+table.clear(ActiveLoadout.BodyParts)
+if decoded.Accessories then
+for k, v in pairs(decoded.Accessories) do
+if v then ActiveLoadout.Accessories[tonumber(k)] = true end
+end
+end
+if decoded.AccessoryOffsets then
+for k, v in pairs(decoded.AccessoryOffsets) do
+ActiveLoadout.AccessoryOffsets[tonumber(k)] = tonumber(v)
+end
+end
+if decoded.Gears then
+for k, v in pairs(decoded.Gears) do
+if v then ActiveLoadout.Gears[tonumber(k)] = true end
+end
+end
+if decoded.BodyParts then
+for k, v in pairs(decoded.BodyParts) do
+if v then ActiveLoadout.BodyParts[tonumber(k)] = true end
+end
+end
+ActiveLoadout.Face = decoded.Face
+ActiveLoadout.Shirt = decoded.Shirt
+ActiveLoadout.Pants = decoded.Pants
+ActiveLoadout.Korblox = decoded.Korblox == true
+ActiveLoadout.Headless = decoded.Headless == true
+rebuildLoadout()
+return true
+end
+local function deleteConfig(name)
+MemoryConfigs[name] = nil
+if hasFileSupport and delfile then
+local path = CONFIG_FOLDER .. "/" .. name .. ".json"
+if isfile(path) then
+pcall(function() delfile(path) end)
+end
+end
+end
+local function getSavedConfigNames()
+local namesMap = {}
+for k, _ in pairs(MemoryConfigs) do namesMap[k] = true end
+if hasFileSupport then
+pcall(function()
+for _, file in ipairs(listfiles(CONFIG_FOLDER)) do
+local fileName = file:match("([^/\]+)%.json$")
+if fileName then namesMap[fileName] = true end
+end
+end)
+end
+local list = {}
+for name, _ in pairs(namesMap) do table.insert(list, name) end
+table.sort(list)
+return list
+end
+-- ==========================================
+-- UI
+-- ==========================================
+local guiParent = (gethui and gethui()) or CoreGui
+local oldGui = guiParent:FindFirstChild("VisualAvatarHubClean")
+if oldGui then oldGui:Destroy() end
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "VisualAvatarHubClean"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.Parent = guiParent
+local MainFrame = Instance.new("Frame")
+MainFrame.Size = UDim2.new(0, 580, 0, 385)
+MainFrame.Position = UDim2.new(0.5, -290, 0.5, -192)
+MainFrame.BackgroundColor3 = Color3.fromRGB(13, 14, 18)
+MainFrame.BorderSizePixel = 0
+MainFrame.Parent = ScreenGui
+Instance.new("UICorner", MainFrame).CornerRadius = UDim.new(0, 10)
+local MainStroke = Instance.new("UIStroke", MainFrame)
+MainStroke.Color = Color3.fromRGB(36, 39, 48)
+MainStroke.Thickness = 1
+local Sidebar = Instance.new("Frame")
+Sidebar.Size = UDim2.new(0, 156, 1, 0)
+Sidebar.BackgroundColor3 = Color3.fromRGB(18, 19, 24)
+Sidebar.BorderSizePixel = 0
+Sidebar.Parent = MainFrame
+Instance.new("UICorner", Sidebar).CornerRadius = UDim.new(0, 10)
+local SideLine = Instance.new("Frame")
+SideLine.Size = UDim2.new(0, 1, 1, 0)
+SideLine.Position = UDim2.new(1, 0, 0, 0)
+SideLine.BackgroundColor3 = Color3.fromRGB(32, 35, 44)
+SideLine.BorderSizePixel = 0
+SideLine.Parent = Sidebar
+local BrandTitle = Instance.new("TextLabel")
+BrandTitle.Size = UDim2.new(1, -24, 0, 24)
+BrandTitle.Position = UDim2.new(0, 14, 0, 14)
+BrandTitle.BackgroundTransparency = 1
+BrandTitle.Text = "AVATAR CHANGER"
+BrandTitle.TextColor3 = Color3.fromRGB(245, 247, 255)
+BrandTitle.Font = Enum.Font.GothamBlack
+BrandTitle.TextSize = 13
+BrandTitle.TextXAlignment = Enum.TextXAlignment.Left
+BrandTitle.Parent = Sidebar
+local BrandSub = Instance.new("TextLabel")
+BrandSub.Size = UDim2.new(1, -24, 0, 14)
+BrandSub.Position = UDim2.new(0, 14, 0, 34)
+BrandSub.BackgroundTransparency = 1
+BrandSub.Text = "Visual Client Edition"
+BrandSub.TextColor3 = Color3.fromRGB(105, 112, 130)
+BrandSub.Font = Enum.Font.GothamMedium
+BrandSub.TextSize = 10
+BrandSub.TextXAlignment = Enum.TextXAlignment.Left
+BrandSub.Parent = Sidebar
+local NavContainer = Instance.new("Frame")
+NavContainer.Size = UDim2.new(1, -16, 1, -155)
+NavContainer.Position = UDim2.new(0, 8, 0, 62)
+NavContainer.BackgroundTransparency = 1
+NavContainer.Parent = Sidebar
+local NavLayout = Instance.new("UIListLayout")
+NavLayout.Padding = UDim.new(0, 4)
+NavLayout.Parent = NavContainer
+local BindBtn = Instance.new("TextButton")
+BindBtn.Size = UDim2.new(1, -16, 0, 28)
+BindBtn.Position = UDim2.new(0, 8, 1, -72)
+BindBtn.BackgroundColor3 = Color3.fromRGB(24, 27, 35)
+BindBtn.Text = "Menu Bind: " .. ToggleKeybind.Name
+BindBtn.TextColor3 = Color3.fromRGB(185, 195, 215)
+BindBtn.Font = Enum.Font.GothamSemibold
+BindBtn.TextSize = 11
+BindBtn.Parent = Sidebar
+Instance.new("UICorner", BindBtn).CornerRadius = UDim.new(0, 6)
+local BindStroke = Instance.new("UIStroke", BindBtn)
+BindStroke.Color = Color3.fromRGB(40, 44, 56)
+BindStroke.Thickness = 1
+BindBtn.MouseButton1Click:Connect(function()
+if isBindingKey then return end
+isBindingKey = true
+BindBtn.Text = "Press any key..."
+BindBtn.TextColor3 = Color3.fromRGB(115, 175, 255)
+BindStroke.Color = Color3.fromRGB(56, 116, 235)
+end)
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+if isBindingKey then
+if input.KeyCode ~= Enum.KeyCode.Unknown then
+ToggleKeybind = input.KeyCode
+saveSettingsToDisk()
+end
+isBindingKey = false
+BindBtn.Text = "Menu Bind: " .. ToggleKeybind.Name
+BindBtn.TextColor3 = Color3.fromRGB(185, 195, 215)
+BindStroke.Color = Color3.fromRGB(40, 44, 56)
+return
+end
+if not gameProcessed and input.KeyCode == ToggleKeybind then
+MainFrame.Visible = not MainFrame.Visible
+end
+end)
+local ResetBtn = Instance.new("TextButton")
+ResetBtn.Size = UDim2.new(1, -16, 0, 30)
+ResetBtn.Position = UDim2.new(0, 8, 1, -38)
+ResetBtn.BackgroundColor3 = Color3.fromRGB(28, 20, 24)
+ResetBtn.Text = "Reset Outfit"
+ResetBtn.TextColor3 = Color3.fromRGB(235, 95, 105)
+ResetBtn.Font = Enum.Font.GothamSemibold
+ResetBtn.TextSize = 11
+ResetBtn.Parent = Sidebar
+Instance.new("UICorner", ResetBtn).CornerRadius = UDim.new(0, 6)
+local ResetStroke = Instance.new("UIStroke", ResetBtn)
+ResetStroke.Color = Color3.fromRGB(70, 32, 38)
+ResetStroke.Thickness = 1
+local currentTab = "Accessories"
+ResetBtn.MouseButton1Click:Connect(function()
+table.clear(ActiveLoadout.Accessories)
+table.clear(ActiveLoadout.AccessoryOffsets)
+table.clear(ActiveLoadout.Gears)
+table.clear(ActiveLoadout.BodyParts)
+ActiveLoadout.Face = nil
+ActiveLoadout.Korblox = false
+ActiveLoadout.Headless = false
+ActiveLoadout.Shirt = nil
+ActiveLoadout.Pants = nil
+rebuildLoadout()
+if renderTab then renderTab() end
+end)
+local RightArea = Instance.new("Frame")
+RightArea.Size = UDim2.new(1, -157, 1, 0)
+RightArea.Position = UDim2.new(0, 157, 0, 0)
+RightArea.BackgroundTransparency = 1
+RightArea.Parent = MainFrame
+local HeaderBar = Instance.new("Frame")
+HeaderBar.Size = UDim2.new(1, 0, 0, 42)
+HeaderBar.BackgroundTransparency = 1
+HeaderBar.Parent = RightArea
+local HeaderLine = Instance.new("Frame")
+HeaderLine.Size = UDim2.new(1, 0, 0, 1)
+HeaderLine.Position = UDim2.new(0, 0, 1, 0)
+HeaderLine.BackgroundColor3 = Color3.fromRGB(32, 35, 44)
+HeaderLine.BorderSizePixel = 0
+HeaderLine.Parent = HeaderBar
+local SectionTitle = Instance.new("TextLabel")
+SectionTitle.Size = UDim2.new(1, -60, 1, 0)
+SectionTitle.Position = UDim2.new(0, 16, 0, 0)
+SectionTitle.BackgroundTransparency = 1
+SectionTitle.Text = "Limited"
+SectionTitle.TextColor3 = Color3.fromRGB(230, 235, 245)
+SectionTitle.Font = Enum.Font.GothamBold
+SectionTitle.TextSize = 13
+SectionTitle.TextXAlignment = Enum.TextXAlignment.Left
+SectionTitle.Parent = HeaderBar
+local CloseBtn = Instance.new("TextButton")
+CloseBtn.Size = UDim2.new(0, 26, 0, 26)
+CloseBtn.Position = UDim2.new(1, -36, 0.5, -13)
+CloseBtn.BackgroundColor3 = Color3.fromRGB(26, 28, 36)
+CloseBtn.Text = "X"
+CloseBtn.TextColor3 = Color3.fromRGB(170, 178, 195)
+CloseBtn.Font = Enum.Font.GothamBold
+CloseBtn.TextSize = 12
+CloseBtn.Parent = HeaderBar
+Instance.new("UICorner", CloseBtn).CornerRadius = UDim.new(0, 6)
+CloseBtn.MouseButton1Click:Connect(function()
+MainFrame.Visible = false
+end)
+local ContentScroll = Instance.new("ScrollingFrame")
+ContentScroll.Size = UDim2.new(1, -24, 1, -98)
+ContentScroll.Position = UDim2.new(0, 12, 0, 50)
+ContentScroll.BackgroundTransparency = 1
+ContentScroll.BorderSizePixel = 0
+ContentScroll.ScrollBarThickness = 2
+ContentScroll.ScrollBarImageColor3 = Color3.fromRGB(75, 85, 110)
+ContentScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+ContentScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+ContentScroll.Parent = RightArea
+local ContentLayout = Instance.new("UIListLayout")
+ContentLayout.Padding = UDim.new(0, 6)
+ContentLayout.Parent = ContentScroll
+local ContentPad = Instance.new("UIPadding")
+ContentPad.PaddingBottom = UDim.new(0, 6)
+ContentPad.Parent = ContentScroll
+local BottomBar = Instance.new("Frame")
+BottomBar.Size = UDim2.new(1, -24, 0, 32)
+BottomBar.Position = UDim2.new(0, 12, 1, -40)
+BottomBar.BackgroundTransparency = 1
+BottomBar.Parent = RightArea
+local IdInput = Instance.new("TextBox")
+IdInput.Size = UDim2.new(1, -94, 1, 0)
+IdInput.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
+IdInput.PlaceholderText = "Enter Asset, Bundle, Body Part or Face ID..."
+IdInput.PlaceholderColor3 = Color3.fromRGB(95, 102, 120)
+IdInput.Text = ""
+IdInput.TextColor3 = Color3.fromRGB(235, 240, 250)
+IdInput.Font = Enum.Font.GothamMedium
+IdInput.TextSize = 11
+IdInput.ClearTextOnFocus = false
+IdInput.Parent = BottomBar
+Instance.new("UICorner", IdInput).CornerRadius = UDim.new(0, 6)
+local InputStroke = Instance.new("UIStroke", IdInput)
+InputStroke.Color = Color3.fromRGB(38, 42, 54)
+InputStroke.Thickness = 1
+local ApplyIdBtn = Instance.new("TextButton")
+ApplyIdBtn.Size = UDim2.new(0, 86, 1, 0)
+ApplyIdBtn.Position = UDim2.new(1, -86, 0, 0)
+ApplyIdBtn.BackgroundColor3 = Color3.fromRGB(56, 116, 235)
+ApplyIdBtn.Text = "Equip ID"
+ApplyIdBtn.TextColor3 = Color3.new(1, 1, 1)
+ApplyIdBtn.Font = Enum.Font.GothamBold
+ApplyIdBtn.TextSize = 11
+ApplyIdBtn.Parent = BottomBar
+Instance.new("UICorner", ApplyIdBtn).CornerRadius = UDim.new(0, 6)
+local function makeDraggable(dragTarget, moveTarget)
+local dragging, dragStart, startPos
+dragTarget.InputBegan:Connect(function(input)
+if input.UserInputType == Enum.UserInputType.MouseButton1 then
+dragging = true
+dragStart = input.Position
+startPos = moveTarget.Position
+end
+end)
+UserInputService.InputChanged:Connect(function(input)
+if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+local delta = input.Position - dragStart
+moveTarget.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+end
+end)
+UserInputService.InputEnded:Connect(function(input)
+if input.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
+end)
+end
+makeDraggable(Sidebar, MainFrame)
+makeDraggable(HeaderBar, MainFrame)
+local function createCard(title, subInfo, isEquipped, isLoading, onClick, itemIdForHeight, onDeleteCustom)
+local row = Instance.new("Frame")
+row.Size = UDim2.new(1, 0, 0, 38)
+row.BackgroundColor3 = isEquipped and Color3.fromRGB(22, 36, 32) or Color3.fromRGB(20, 22, 28)
+row.BorderSizePixel = 0
+row.Parent = ContentScroll
+Instance.new("UICorner", row).CornerRadius = UDim.new(0, 7)
+local stroke = Instance.new("UIStroke", row)
+stroke.Color = isEquipped and Color3.fromRGB(48, 130, 98) or Color3.fromRGB(34, 37, 46)
+stroke.Thickness = 1
+local rightReserved = 86
+if isEquipped and itemIdForHeight then rightReserved = rightReserved + 96 end
+if onDeleteCustom then rightReserved = rightReserved + 32 end
+local clickArea = Instance.new("TextButton")
+clickArea.Size = UDim2.new(1, -rightReserved, 1, 0)
+clickArea.BackgroundTransparency = 1
+clickArea.Text = ""
+clickArea.Parent = row
+clickArea.MouseButton1Click:Connect(onClick)
+local lbl = Instance.new("TextLabel")
+lbl.Size = UDim2.new(1, -12, 0, 18)
+lbl.Position = UDim2.new(0, 12, 0, subInfo and 4 or 10)
+lbl.BackgroundTransparency = 1
+lbl.Text = title
+lbl.TextColor3 = Color3.fromRGB(235, 240, 248)
+lbl.Font = Enum.Font.GothamSemibold
+lbl.TextSize = 12
+lbl.TextXAlignment = Enum.TextXAlignment.Left
+lbl.TextTruncate = Enum.TextTruncate.AtEnd
+lbl.Parent = clickArea
+if subInfo then
+local subLbl = Instance.new("TextLabel")
+subLbl.Size = UDim2.new(1, -12, 0, 12)
+subLbl.Position = UDim2.new(0, 12, 0, 22)
+subLbl.BackgroundTransparency = 1
+subLbl.Text = subInfo
+subLbl.TextColor3 = Color3.fromRGB(100, 108, 125)
+subLbl.Font = Enum.Font.GothamMedium
+subLbl.TextSize = 10
+subLbl.TextXAlignment = Enum.TextXAlignment.Left
+subLbl.Parent = clickArea
+end
+local cursorX = -8
+if onDeleteCustom then
+local delBtn = Instance.new("TextButton")
+delBtn.Size = UDim2.new(0, 24, 0, 24)
+delBtn.Position = UDim2.new(1, cursorX - 24, 0.5, -12)
+delBtn.BackgroundColor3 = Color3.fromRGB(45, 24, 28)
+delBtn.Text = "X"
+delBtn.TextColor3 = Color3.fromRGB(235, 95, 105)
+delBtn.Font = Enum.Font.GothamBold
+delBtn.TextSize = 11
+delBtn.Parent = row
+Instance.new("UICorner", delBtn).CornerRadius = UDim.new(0, 5)
+delBtn.MouseButton1Click:Connect(onDeleteCustom)
+cursorX = cursorX - 30
+end
+local badgeBtn = Instance.new("TextButton")
+badgeBtn.Size = UDim2.new(0, 72, 0, 24)
+badgeBtn.Position = UDim2.new(1, cursorX - 72, 0.5, -12)
+badgeBtn.BackgroundColor3 = isLoading and Color3.fromRGB(70, 60, 25) or (isEquipped and Color3.fromRGB(42, 138, 96) or Color3.fromRGB(32, 35, 45))
+badgeBtn.Text = isLoading and "Loading..." or (isEquipped and "Equipped" or "Equip")
+badgeBtn.TextColor3 = isLoading and Color3.fromRGB(255, 220, 110) or (isEquipped and Color3.new(1, 1, 1) or Color3.fromRGB(165, 175, 195))
+badgeBtn.Font = Enum.Font.GothamBold
+badgeBtn.TextSize = 11
+badgeBtn.Parent = row
+Instance.new("UICorner", badgeBtn).CornerRadius = UDim.new(0, 5)
+badgeBtn.MouseButton1Click:Connect(onClick)
+cursorX = cursorX - 78
+if isEquipped and itemIdForHeight then
+local currentY = ActiveLoadout.AccessoryOffsets[itemIdForHeight] or 0
+local upBtn = Instance.new("TextButton")
+upBtn.Size = UDim2.new(0, 22, 0, 24)
+upBtn.Position = UDim2.new(1, cursorX - 22, 0.5, -12)
+upBtn.BackgroundColor3 = Color3.fromRGB(28, 46, 40)
+upBtn.Text = "+"
+upBtn.TextColor3 = Color3.new(1, 1, 1)
+upBtn.Font = Enum.Font.GothamBold
+upBtn.TextSize = 12
+upBtn.Parent = row
+Instance.new("UICorner", upBtn).CornerRadius = UDim.new(0, 5)
+cursorX = cursorX - 25
+local valLbl = Instance.new("TextLabel")
+valLbl.Size = UDim2.new(0, 38, 0, 24)
+valLbl.Position = UDim2.new(1, cursorX - 38, 0.5, -12)
+valLbl.BackgroundTransparency = 1
+valLbl.Text = string.format("%.2f", currentY)
+valLbl.TextColor3 = Color3.fromRGB(165, 225, 195)
+valLbl.Font = Enum.Font.GothamBold
+valLbl.TextSize = 10
+valLbl.Parent = row
+cursorX = cursorX - 40
+local downBtn = Instance.new("TextButton")
+downBtn.Size = UDim2.new(0, 22, 0, 24)
+downBtn.Position = UDim2.new(1, cursorX - 22, 0.5, -12)
+downBtn.BackgroundColor3 = Color3.fromRGB(28, 46, 40)
+downBtn.Text = "-"
+downBtn.TextColor3 = Color3.new(1, 1, 1)
+downBtn.Font = Enum.Font.GothamBold
+downBtn.TextSize = 12
+downBtn.Parent = row
+Instance.new("UICorner", downBtn).CornerRadius = UDim.new(0, 5)
+local function adjustY(delta)
+local cur = ActiveLoadout.AccessoryOffsets[itemIdForHeight] or 0
+cur = math.floor((cur + delta) * 100 + 0.5) / 100
+ActiveLoadout.AccessoryOffsets[itemIdForHeight] = cur
+valLbl.Text = string.format("%.2f", cur)
+end
+downBtn.MouseButton1Click:Connect(function() adjustY(-0.05) end)
+upBtn.MouseButton1Click:Connect(function() adjustY(0.05) end)
+end
+end
+local function createConfigRow(cfgName)
+local row = Instance.new("Frame")
+row.Size = UDim2.new(1, 0, 0, 38)
+row.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
+row.BorderSizePixel = 0
+row.Parent = ContentScroll
+Instance.new("UICorner", row).CornerRadius = UDim.new(0, 7)
+Instance.new("UIStroke", row).Color = Color3.fromRGB(34, 37, 46)
+local lbl = Instance.new("TextLabel")
+lbl.Size = UDim2.new(1, -135, 1, 0)
+lbl.Position = UDim2.new(0, 12, 0, 0)
+lbl.BackgroundTransparency = 1
+lbl.Text = cfgName
+lbl.TextColor3 = Color3.fromRGB(235, 240, 248)
+lbl.Font = Enum.Font.GothamSemibold
+lbl.TextSize = 12
+lbl.TextXAlignment = Enum.TextXAlignment.Left
+lbl.Parent = row
+local loadBtn = Instance.new("TextButton")
+loadBtn.Size = UDim2.new(0, 76, 0, 24)
+loadBtn.Position = UDim2.new(1, -114, 0.5, -12)
+loadBtn.BackgroundColor3 = Color3.fromRGB(56, 116, 235)
+loadBtn.Text = "Load"
+loadBtn.TextColor3 = Color3.new(1, 1, 1)
+loadBtn.Font = Enum.Font.GothamBold
+loadBtn.TextSize = 11
+loadBtn.Parent = row
+Instance.new("UICorner", loadBtn).CornerRadius = UDim.new(0, 5)
+loadBtn.MouseButton1Click:Connect(function()
+if loadConfig(cfgName) then
+loadBtn.Text = "Loaded"
+loadBtn.BackgroundColor3 = Color3.fromRGB(42, 138, 96)
+task.wait(0.8)
+loadBtn.Text = "Load"
+loadBtn.BackgroundColor3 = Color3.fromRGB(56, 116, 235)
+end
+end)
+local delBtn = Instance.new("TextButton")
+delBtn.Size = UDim2.new(0, 26, 0, 24)
+delBtn.Position = UDim2.new(1, -32, 0.5, -12)
+delBtn.BackgroundColor3 = Color3.fromRGB(45, 24, 28)
+delBtn.Text = "X"
+delBtn.TextColor3 = Color3.fromRGB(235, 95, 105)
+delBtn.Font = Enum.Font.GothamBold
+delBtn.TextSize = 11
+delBtn.Parent = row
+Instance.new("UICorner", delBtn).CornerRadius = UDim.new(0, 5)
+delBtn.MouseButton1Click:Connect(function()
+deleteConfig(cfgName)
+renderTab()
+end)
+end
+renderTab = function()
+for _, child in ipairs(ContentScroll:GetChildren()) do
+if child:IsA("GuiObject") then child:Destroy() end
+end
+if currentTab == "Configs" then
+IdInput.PlaceholderText = "Enter new config name..."
+ApplyIdBtn.Text = "Save"
+else
+IdInput.PlaceholderText = "Enter Asset, Bundle, Body Part or Face ID..."
+ApplyIdBtn.Text = "Equip ID"
+end
+if currentTab == "Accessories" then
+SectionTitle.Text = "Limited"
+for _, item in ipairs(Catalog.Accessories) do
+local eq = ActiveLoadout.Accessories[item.ID] == true
+local loading = LoadingAssets[item.ID] == true
+createCard(item.Name, "ID: " .. item.ID, eq, loading, function()
+ActiveLoadout.Accessories[item.ID] = not eq
+rebuildLoadout()
+renderTab()
+end, item.ID, nil)
+end
+elseif currentTab == "Gears" then
+SectionTitle.Text = "Gear"
+for _, item in ipairs(Catalog.Gears) do
+local eq = ActiveLoadout.Gears[item.ID] == true
+local loading = LoadingAssets[item.ID] == true
+createCard(item.Name, "ID: " .. item.ID, eq, loading, function()
+ActiveLoadout.Gears[item.ID] = not eq
+rebuildLoadout()
+renderTab()
+end, nil, nil)
+end
+elseif currentTab == "Added" then
+SectionTitle.Text = "Added (" .. #CustomItemsList .. ")"
+if #CustomItemsList == 0 then
+local emptyLbl = Instance.new("TextLabel")
+emptyLbl.Size = UDim2.new(1, 0, 0, 40)
+emptyLbl.BackgroundTransparency = 1
+emptyLbl.Text = "No items added yet. Enter any ID below and click Equip ID."
+emptyLbl.TextColor3 = Color3.fromRGB(115, 122, 140)
+emptyLbl.Font = Enum.Font.GothamMedium
+emptyLbl.TextSize = 11
+emptyLbl.Parent = ContentScroll
+else
+for _, item in ipairs(CustomItemsList) do
+local isEq = false
+local isAcc = (item.Type == "Accessory")
+local loading = LoadingAssets[item.ID] == true
+if isAcc then
+isEq = ActiveLoadout.Accessories[item.ID] == true
+elseif item.Type == "Gear" then
+isEq = ActiveLoadout.Gears[item.ID] == true
+elseif item.Type == "BodyPart" then
+isEq = ActiveLoadout.BodyParts[item.ID] == true
+elseif item.Type == "Face" then
+isEq = ActiveLoadout.Face == item.ID
+elseif item.Type == "Shirt" then
+isEq = ActiveLoadout.Shirt == item.ID
+elseif item.Type == "Pants" then
+isEq = ActiveLoadout.Pants == item.ID
+end
+createCard(
+item.Name,
+item.Type .. "  |  ID: " .. tostring(item.ID),
+isEq,
+loading,
+function()
+if isAcc then
+ActiveLoadout.Accessories[item.ID] = not isEq
+elseif item.Type == "Gear" then
+ActiveLoadout.Gears[item.ID] = not isEq
+elseif item.Type == "BodyPart" then
+ActiveLoadout.BodyParts[item.ID] = not isEq
+elseif item.Type == "Face" then
+ActiveLoadout.Face = isEq and nil or item.ID
+elseif item.Type == "Shirt" then
+ActiveLoadout.Shirt = isEq and nil or item.ID
+elseif item.Type == "Pants" then
+ActiveLoadout.Pants = isEq and nil or item.ID
+end
+rebuildLoadout()
+renderTab()
+end,
+isAcc and item.ID or nil,
+function()
+if isAcc then
+ActiveLoadout.Accessories[item.ID] = nil
+elseif item.Type == "Gear" then
+ActiveLoadout.Gears[item.ID] = nil
+elseif item.Type == "BodyPart" then
+ActiveLoadout.BodyParts[item.ID] = nil
+elseif item.Type == "Face" and ActiveLoadout.Face == item.ID then
+ActiveLoadout.Face = nil
+elseif item.Type == "Shirt" and ActiveLoadout.Shirt == item.ID then
+ActiveLoadout.Shirt = nil
+elseif item.Type == "Pants" and ActiveLoadout.Pants == item.ID then
+ActiveLoadout.Pants = nil
+end
+removeCustomItem(item.ID)
+rebuildLoadout()
+renderTab()
+end
+)
+end
+end
+elseif currentTab == "Special" then
+SectionTitle.Text = "Korblox & Headless (R6)"
+for _, item in ipairs(Catalog.Special) do
+local eq = ActiveLoadout[item.Key] == true
+createCard(item.Name, nil, eq, false, function()
+ActiveLoadout[item.Key] = not eq
+rebuildLoadout()
+renderTab()
+end, nil, nil)
+end
+elseif currentTab == "Clothing" then
+SectionTitle.Text = "Clothing"
+for _, item in ipairs(Catalog.Clothing) do
+local eq = (ActiveLoadout.Shirt == item.ID) or (ActiveLoadout.Pants == item.ID)
+local loading = LoadingAssets[item.ID] == true
+createCard(item.Name, "ID: " .. item.ID, eq, loading, function()
+if ActiveLoadout.Shirt == item.ID then
+ActiveLoadout.Shirt = nil
+rebuildLoadout()
+renderTab()
+return
+elseif ActiveLoadout.Pants == item.ID then
+ActiveLoadout.Pants = nil
+rebuildLoadout()
+renderTab()
+return
+end
+getAssetAsync(item.ID, function(asset)
+if not asset then return end
+if asset:IsA("Shirt") then
+ActiveLoadout.Shirt = item.ID
+elseif asset:IsA("Pants") then
+ActiveLoadout.Pants = item.ID
+end
+rebuildLoadout()
+renderTab()
+end)
+renderTab()
+end, nil, nil)
+end
+elseif currentTab == "Configs" then
+SectionTitle.Text = "Saved Configs"
+local configs = getSavedConfigNames()
+if #configs == 0 then
+local emptyLbl = Instance.new("TextLabel")
+emptyLbl.Size = UDim2.new(1, 0, 0, 40)
+emptyLbl.BackgroundTransparency = 1
+emptyLbl.Text = "No saved configs. Enter a name below and click Save."
+emptyLbl.TextColor3 = Color3.fromRGB(115, 122, 140)
+emptyLbl.Font = Enum.Font.GothamMedium
+emptyLbl.TextSize = 11
+emptyLbl.Parent = ContentScroll
+else
+for _, cfgName in ipairs(configs) do
+createConfigRow(cfgName)
+end
+end
+end
+end
+local function processEquipAsset(id, asset)
+if asset:IsA("Accessory") or asset:IsA("Hat") then
+ActiveLoadout.Accessories[id] = true
+addOrUpdateCustomItemAsync(id, "Accessory")
+return true
+elseif asset:IsA("Tool") then
+ActiveLoadout.Gears[id] = true
+addOrUpdateCustomItemAsync(id, "Gear")
+return true
+elseif asset:IsA("Decal") then
+ActiveLoadout.Face = id
+addOrUpdateCustomItemAsync(id, "Face")
+return true
+elseif asset:IsA("Shirt") then
+ActiveLoadout.Shirt = id
+addOrUpdateCustomItemAsync(id, "Shirt")
+return true
+elseif asset:IsA("Pants") then
+ActiveLoadout.Pants = id
+addOrUpdateCustomItemAsync(id, "Pants")
+return true
+elseif asset:IsA("CharacterMesh") or asset:IsA("MeshPart") or asset:IsA("SpecialMesh") or asset:IsA("Folder") or asset:IsA("Model") or asset:IsA("Configuration") then
+ActiveLoadout.BodyParts[id] = true
+addOrUpdateCustomItemAsync(id, "BodyPart")
+return true
+end
+return false
+end
+ApplyIdBtn.MouseButton1Click:Connect(function()
+if currentTab == "Configs" then
+local name = IdInput.Text
+if saveConfig(name) then
+IdInput.Text = ""
+ApplyIdBtn.Text = "Saved"
+renderTab()
+task.wait(0.8)
+ApplyIdBtn.Text = "Save"
+end
+return
+end
+local id = tonumber(IdInput.Text)
+if not id then return end
+IdInput.Text = ""
+ApplyIdBtn.Text = "Loading..."
+getAssetAsync(id, function(asset)
+if asset then
+if processEquipAsset(id, asset) then
+ApplyIdBtn.Text = "Equip ID"
+rebuildLoadout()
+renderTab()
+else
+ApplyIdBtn.Text = "Unsupported"
+task.wait(1)
+ApplyIdBtn.Text = "Equip ID"
+end
+else
+task.spawn(function()
+local okBundle, bundleInfo = pcall(function()
+return AssetService:GetBundleDetailsAsync(id)
+end)
+if okBundle and bundleInfo and bundleInfo.Items then
+for _, bItem in ipairs(bundleInfo.Items) do
+if bItem.Type == "Asset" and bItem.Id then
+getAssetAsync(bItem.Id, function(subAsset)
+if subAsset then
+processEquipAsset(bItem.Id, subAsset)
+rebuildLoadout()
+renderTab()
+end
+end)
+end
+end
+ApplyIdBtn.Text = "Bundle OK"
+task.wait(1)
+ApplyIdBtn.Text = "Equip ID"
+else
+ApplyIdBtn.Text = "Invalid ID"
+task.wait(1)
+ApplyIdBtn.Text = "Equip ID"
+end
+end)
+end
+end)
+end)
+local tabs = {
+{Key = "Accessories", Label = "Limited"},
+{Key = "Gears", Label = "Gear"},
+{Key = "Added", Label = "Added"},
+{Key = "Special", Label = "Korblox & Headless"},
+{Key = "Clothing", Label = "Clothing"},
+{Key = "Configs", Label = "Configs"},
+}
+local tabButtons = {}
+for _, t in ipairs(tabs) do
+local tBtn = Instance.new("TextButton")
+tBtn.Size = UDim2.new(1, 0, 0, 30)
+tBtn.BackgroundColor3 = (t.Key == currentTab) and Color3.fromRGB(56, 116, 235) or Color3.fromRGB(24, 26, 33)
+tBtn.Text = "  " .. t.Label
+tBtn.TextColor3 = (t.Key == currentTab) and Color3.new(1, 1, 1) or Color3.fromRGB(165, 172, 190)
+tBtn.Font = Enum.Font.GothamSemibold
+tBtn.TextSize = 11
+tBtn.TextXAlignment = Enum.TextXAlignment.Left
+tBtn.Parent = NavContainer
+Instance.new("UICorner", tBtn).CornerRadius = UDim.new(0, 6)
+tabButtons[t.Key] = tBtn
+tBtn.MouseButton1Click:Connect(function()
+currentTab = t.Key
+for k, b in pairs(tabButtons) do
+local active = (k == currentTab)
+b.BackgroundColor3 = active and Color3.fromRGB(56, 116, 235) or Color3.fromRGB(24, 26, 33)
+b.TextColor3 = active and Color3.new(1, 1, 1) or Color3.fromRGB(165, 172, 190)
+end
+renderTab()
+end)
+end
+renderTab()
