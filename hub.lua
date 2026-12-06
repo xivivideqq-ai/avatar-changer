@@ -1,3 +1,5 @@
+repeat task.wait() until game:IsLoaded()
+
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local InsertService = game:GetService("InsertService")
@@ -8,6 +10,10 @@ local HttpService = game:GetService("HttpService")
 local CoreGui = game:GetService("CoreGui")
 
 local player = Players.LocalPlayer
+while not player do
+    task.wait()
+    player = Players.LocalPlayer
+end
 local camera = workspace.CurrentCamera
 
 -- ==========================================
@@ -38,8 +44,8 @@ local Catalog = {
         {Name = "Speed Coil", ID = 99119158},
     },
     Special = {
-        {Name = "Korblox Right Leg (R6)", Key = "Korblox"},
-        {Name = "Headless Head (R6)", Key = "Headless"},
+        {Name = "Korblox Right Leg", Key = "Korblox"},
+        {Name = "Headless Head", Key = "Headless"},
     },
     Clothing = {
         {Name = "Black Adidas Hoodie (Shirt)", ID = 144076358},
@@ -54,17 +60,20 @@ local Catalog = {
 -- ==========================================
 local SETTINGS_FILE = "VisualAvatarHub_Settings.json"
 local CUSTOM_ITEMS_FILE = "VisualAvatarHub_CustomItems.json"
+local ALL_CONFIGS_FILE = "VisualAvatarHub_AllConfigs.json"
 local CustomItemsList = {}
 local ToggleKeybind = Enum.KeyCode.L
+local AutoLoadConfigName = nil
 local isBindingKey = false
 
-local hasFileSupport = (writefile ~= nil and readfile ~= nil and isfile ~= nil and listfiles ~= nil and makefolder ~= nil)
+local hasFileSupport = (writefile ~= nil and readfile ~= nil and isfile ~= nil)
 
 local function saveSettingsToDisk()
     if not hasFileSupport then return end
     pcall(function()
         writefile(SETTINGS_FILE, HttpService:JSONEncode({
-            ToggleKey = ToggleKeybind.Name
+            ToggleKey = ToggleKeybind.Name,
+            AutoConfig = AutoLoadConfigName
         }))
     end)
 end
@@ -74,10 +83,13 @@ local function loadSettingsFromDisk()
     pcall(function()
         local raw = readfile(SETTINGS_FILE)
         local decoded = HttpService:JSONDecode(raw)
-        if type(decoded) == "table" and decoded.ToggleKey then
-            local key = Enum.KeyCode[decoded.ToggleKey]
-            if key then
-                ToggleKeybind = key
+        if type(decoded) == "table" then
+            if decoded.ToggleKey then
+                local key = Enum.KeyCode[decoded.ToggleKey]
+                if key then ToggleKeybind = key end
+            end
+            if decoded.AutoConfig and decoded.AutoConfig ~= "" then
+                AutoLoadConfigName = decoded.AutoConfig
             end
         end
     end)
@@ -163,7 +175,6 @@ local ActiveLoadout = {
 
 local OriginalBodyBackup = {
     CharacterMeshes = {},
-    R15Meshes = {},
     HeadMesh = nil,
     HeadTransparency = 0,
     FaceTexture = nil,
@@ -174,29 +185,53 @@ local OriginalBodyBackup = {
 local AssetCache = {}
 local LoadingAssets = {}
 local RenderedAccessories = {}
+local ParsedBodyDataCache = {} -- Мгновенный кэш легких данных без 3D-моделей
+local LoadingBodyParts = {}
 local rebuildLoadout
 
 local function saveOriginalBodyBackup(character)
-    table.clear(OriginalBodyBackup.CharacterMeshes)
-    table.clear(OriginalBodyBackup.R15Meshes)
     table.clear(OriginalBodyBackup.SavedSurfaceAppearances)
     OriginalBodyBackup.HeadMesh = nil
     OriginalBodyBackup.FaceTexture = nil
     OriginalBodyBackup.HadFace = false
 
     for _, child in ipairs(character:GetChildren()) do
-        if child:IsA("CharacterMesh") then
-            table.insert(OriginalBodyBackup.CharacterMeshes, child:Clone())
-        elseif child:IsA("MeshPart") then
-            OriginalBodyBackup.R15Meshes[child.Name] = child:Clone()
+        if child:IsA("CharacterMesh") and not child:GetAttribute("HubBodyMesh") then
+            OriginalBodyBackup.CharacterMeshes[child.BodyPart] = child:Clone()
         end
+    end
+
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    if humanoid and humanoid.RigType == Enum.HumanoidRigType.R6 then
+        task.spawn(function()
+            local ok, desc = pcall(function() return humanoid:GetAppliedDescription() end)
+            if ok and desc then
+                local bodyIds = {desc.Torso, desc.LeftArm, desc.RightArm, desc.LeftLeg, desc.RightLeg}
+                for _, bId in ipairs(bodyIds) do
+                    if bId and bId > 0 then
+                        local okD, dummy = pcall(function()
+                            return Players:CreateHumanoidModelFromDescription(desc, Enum.HumanoidRigType.R6)
+                        end)
+                        if okD and dummy then
+                            for _, cm in ipairs(dummy:GetChildren()) do
+                                if cm:IsA("CharacterMesh") and not OriginalBodyBackup.CharacterMeshes[cm.BodyPart] then
+                                    OriginalBodyBackup.CharacterMeshes[cm.BodyPart] = cm:Clone()
+                                end
+                            end
+                            dummy:Destroy()
+                        end
+                        break
+                    end
+                end
+            end
+        end)
     end
 
     local head = character:FindFirstChild("Head")
     if head then
         OriginalBodyBackup.HeadTransparency = head.Transparency
         local hm = head:FindFirstChildOfClass("SpecialMesh")
-        if hm then
+        if hm and hm.Name ~= "HubDirectMesh" then
             OriginalBodyBackup.HeadMesh = hm:Clone()
         end
         local face = head:FindFirstChild("face") or head:FindFirstChildOfClass("Decal")
@@ -212,6 +247,34 @@ local function saveOriginalBodyBackup(character)
     end
 end
 
+local function fetchRawAsset(id)
+    local url = "rbxassetid://" .. tostring(id)
+    local ok1, objs = pcall(function()
+        return game:GetObjects(url)
+    end)
+    if ok1 and type(objs) == "table" and #objs > 0 then
+        if #objs == 1 then
+            return objs[1]
+        else
+            local folder = Instance.new("Folder")
+            folder.Name = "AssetContainer_" .. tostring(id)
+            for _, o in ipairs(objs) do
+                o.Parent = folder
+            end
+            return folder
+        end
+    end
+
+    local ok2, asset = pcall(function()
+        return InsertService:LoadLocalAsset(url)
+    end)
+    if ok2 and asset then
+        return asset
+    end
+
+    return nil
+end
+
 local function getAssetAsync(id, onLoaded)
     id = tonumber(id)
     if not id then return nil end
@@ -224,11 +287,9 @@ local function getAssetAsync(id, onLoaded)
     LoadingAssets[id] = true
 
     task.spawn(function()
-        local ok, asset = pcall(function()
-            return InsertService:LoadLocalAsset("rbxassetid://" .. tostring(id))
-        end)
+        local asset = fetchRawAsset(id)
         LoadingAssets[id] = nil
-        if ok and asset then
+        if asset then
             AssetCache[id] = asset
             if onLoaded then onLoaded(asset) end
             if rebuildLoadout then rebuildLoadout() end
@@ -242,78 +303,100 @@ local function getAssetAsync(id, onLoaded)
 end
 
 local function clearRenderedAccessories()
-    for _, data in ipairs(RenderedAccessories) do
-        if data.part then data.part:Destroy() end
-    end
-    table.clear(RenderedAccessories)
-
-    for _, obj in ipairs(camera:GetChildren()) do
-        if obj.Name == "HubVisualAcc" then
-            obj:Destroy()
-        end
-    end
+for _, data in ipairs(RenderedAccessories) do
+if data.part then data.part:Destroy() end
 end
-
+table.clear(RenderedAccessories)
+for _, obj in ipairs(camera:GetChildren()) do
+if obj.Name == "HubVisualAcc" then
+obj:Destroy()
+end
+end
+end
 -- ==========================================
--- DIRECT SPECIALMESH ENGINE (КАК KORBLOX & HEADLESS)
+-- ZERO-LAG BODY & BUNDLE ENGINE
 -- ==========================================
+local AssetTypeToDescProp = {
+[17] = "Head",
+[27] = "Torso",
+[28] = "RightArm",
+[29] = "LeftArm",
+[30] = "LeftLeg",
+[31] = "RightLeg",
+[79] = "Head",
+}
 local BodyPartEnumToR6Name = {
-    [Enum.BodyPart.Head] = "Head",
-    [Enum.BodyPart.Torso] = "Torso",
-    [Enum.BodyPart.LeftArm] = "Left Arm",
-    [Enum.BodyPart.RightArm] = "Right Arm",
-    [Enum.BodyPart.LeftLeg] = "Left Leg",
-    [Enum.BodyPart.RightLeg] = "Right Leg",
+[Enum.BodyPart.Head] = "Head",
+[Enum.BodyPart.Torso] = "Torso",
+[Enum.BodyPart.LeftArm] = "Left Arm",
+[Enum.BodyPart.RightArm] = "Right Arm",
+[Enum.BodyPart.LeftLeg] = "Left Leg",
+[Enum.BodyPart.RightLeg] = "Right Leg",
 }
-
-local NameToR6Part = {
-    ["head"] = "Head",
-    ["torso"] = "Torso",
-    ["uppertorso"] = "Torso",
-    ["lowertorso"] = "Torso",
-    ["left arm"] = "Left Arm",
-    ["leftarm"] = "Left Arm",
-    ["leftupperarm"] = "Left Arm",
-    ["leftlowerarm"] = "Left Arm",
-    ["lefthand"] = "Left Arm",
-    ["right arm"] = "Right Arm",
-    ["rightarm"] = "Right Arm",
-    ["rightupperarm"] = "Right Arm",
-    ["rightlowerarm"] = "Right Arm",
-    ["righthand"] = "Right Arm",
-    ["left leg"] = "Left Leg",
-    ["leftleg"] = "Left Leg",
-    ["leftupperleg"] = "Left Leg",
-    ["leftlowerleg"] = "Left Leg",
-    ["leftfoot"] = "Left Leg",
-    ["right leg"] = "Right Leg",
-    ["rightleg"] = "Right Leg",
-    ["rightupperleg"] = "Right Leg",
-    ["rightlowerleg"] = "Right Leg",
-    ["rightfoot"] = "Right Leg",
+local R15ToR6Map = {
+["Head"] = "Head",
+["UpperTorso"] = "Torso",
+["LowerTorso"] = "Torso",
+["LeftUpperArm"] = "Left Arm",
+["LeftLowerArm"] = "Left Arm",
+["LeftHand"] = "Left Arm",
+["RightUpperArm"] = "Right Arm",
+["RightLowerArm"] = "Right Arm",
+["RightHand"] = "Right Arm",
+["LeftUpperLeg"] = "Left Leg",
+["LeftLowerLeg"] = "Left Leg",
+["LeftFoot"] = "Left Leg",
+["RightUpperLeg"] = "Right Leg",
+["RightLowerLeg"] = "Right Leg",
+["RightFoot"] = "Right Leg",
 }
-
+local NameToTargetPart = {
+["head"] = "Head",
+["torso"] = "Torso",
+["uppertorso"] = "UpperTorso",
+["lowertorso"] = "LowerTorso",
+["leftarm"] = "Left Arm",
+["leftupperarm"] = "LeftUpperArm",
+["leftlowerarm"] = "LeftLowerArm",
+["lefthand"] = "LeftHand",
+["rightarm"] = "Right Arm",
+["rightupperarm"] = "RightUpperArm",
+["rightlowerarm"] = "RightLowerArm",
+["righthand"] = "RightHand",
+["leftleg"] = "Left Leg",
+["leftupperleg"] = "LeftUpperLeg",
+["leftlowerleg"] = "LeftLowerLeg",
+["leftfoot"] = "LeftFoot",
+["rightleg"] = "Right Leg",
+["rightupperleg"] = "RightUpperLeg",
+["rightlowerleg"] = "RightLowerLeg",
+["rightfoot"] = "RightFoot",
+}
 local function formatAssetId(val)
-    if not val or val == 0 or val == "" then return "" end
-    local str = tostring(val)
-    if str:find("rbxassetid://") or str:find("http") then
-        return str
-    end
-    return "rbxassetid://" .. str
+if not val or val == 0 or val == "" then return "" end
+local str = tostring(val)
+if str:find("rbxassetid://") or str:find("http") then
+return str
 end
-
+return "rbxassetid://" .. str
+end
 local function applyDirectSpecialMesh(character, partName, meshId, textureId, scale)
-    local part = character:FindFirstChild(partName)
-    if not part or not part:IsA("BasePart") then return end
-
-    for _, v in ipairs(part:GetChildren()) do
-        if v:IsA("SpecialMesh") or v:IsA("CharacterMesh") then
-            v:Destroy()
-        end
-    end
-
-    for enumVal, name in pairs(BodyPartEnumToR6Name) do
-        if name == partName then
+local part = character:FindFirstChild(partName)
+if not part or not part:IsA("BasePart") then return end
+if part:IsA("MeshPart") then
+for _, child in ipairs(part:GetChildren()) do
+if child:IsA("SurfaceAppearance") then
+child:Destroy()
+end
+end
+end
+for _, v in ipairs(part:GetChildren()) do
+if v:IsA("SpecialMesh") or v:IsA("CharacterMesh") then
+v:Destroy()
+end
+end
+for enumVal, name in pairs(BodyPartEnumToR6Name) do
+if name == partName then
 for _, cm in ipairs(character:GetChildren()) do
 if cm:IsA("CharacterMesh") and cm.BodyPart == enumVal then
 cm:Destroy()
@@ -329,77 +412,171 @@ mesh.TextureId = formatAssetId(textureId)
 mesh.Scale = scale or Vector3.new(1, 1, 1)
 mesh.Parent = part
 end
-local function parseAndApplyBodyAsset(character, head, humanoid, obj, hintPartName)
-local objLower = obj.Name:lower()
-local detectedPart = NameToR6Part[objLower] or hintPartName
-if obj:IsA("CharacterMesh") then
-local r6Name = BodyPartEnumToR6Name[obj.BodyPart] or detectedPart
-if r6Name then
-local tex = (obj.BaseTextureId ~= 0 and obj.BaseTextureId) or (obj.OverlayTextureId ~= 0 and obj.OverlayTextureId) or 0
-applyDirectSpecialMesh(character, r6Name, obj.MeshId, tex, Vector3.new(1, 1, 1))
+local function equipR6MeshData(character, data)
+for _, oldCm in ipairs(character:GetChildren()) do
+if oldCm:IsA("CharacterMesh") and oldCm.BodyPart == data.BodyPart then
+oldCm:Destroy()
 end
-elseif obj:IsA("MeshPart") then
-if humanoid.RigType == Enum.HumanoidRigType.R15 then
-local target = character:FindFirstChild(obj.Name)
-if target and target:IsA("MeshPart") then
-pcall(function()
-target:ApplyMesh(obj)
-target:SetAttribute("HubModifiedR15", true)
+end
+local r6PartName = BodyPartEnumToR6Name[data.BodyPart]
+local part = r6PartName and character:FindFirstChild(r6PartName)
+if part then
+local dm = part:FindFirstChild("HubDirectMesh")
+if dm then dm:Destroy() end
+end
+local cm = Instance.new("CharacterMesh")
+cm.BodyPart = data.BodyPart
+cm.MeshId = data.MeshId
+cm.BaseTextureId = data.BaseTextureId
+cm.OverlayTextureId = data.OverlayTextureId
+cm:SetAttribute("HubBodyMesh", true)
+cm.Parent = character
+end
+local function applyCachedBodyData(character, isR15, cached)
+if not cached then return end
+if not isR15 and cached.R6 then
+for _, entry in ipairs(cached.R6) do
+equipR6MeshData(character, entry)
+end
+elseif isR15 and cached.R15 then
+for _, entry in ipairs(cached.R15) do
+if character:FindFirstChild(entry.PartName) then
+applyDirectSpecialMesh(character, entry.PartName, entry.MeshId, entry.TextureID, Vector3.new(1, 1, 1))
+end
+end
+elseif cached.Special then
+for _, entry in ipairs(cached.Special) do
+local target = entry.TargetName
+if not isR15 and R15ToR6Map[target] then
+target = R15ToR6Map[target]
+end
+if character:FindFirstChild(target) then
+applyDirectSpecialMesh(character, target, entry.MeshId, entry.TextureId, entry.Scale)
+end
+end
+end
+end
+-- Фоновая загрузка и кэширование легких данных без пролагов при клике
+local function fetchAndCacheBodyPartAsync(assetId, onReady)
+assetId = tonumber(assetId)
+if not assetId then return end
+if ParsedBodyDataCache[assetId] then
+if onReady then onReady(ParsedBodyDataCache[assetId]) end
+return
+end
+if LoadingBodyParts[assetId] then return end
+LoadingBodyParts[assetId] = true
+task.spawn(function()
+local result = {R6 = {}, R15 = {}, Special = {}}
+local okInfo, info = pcall(function()
+return MarketplaceService:GetProductInfo(assetId)
 end)
-end
-else
-if detectedPart and obj.MeshId ~= "" then
-applyDirectSpecialMesh(character, detectedPart, obj.MeshId, obj.TextureID, Vector3.new(1, 1, 1))
-end
-end
-elseif obj:IsA("SpecialMesh") then
-if obj.MeshId ~= "" then
-local targetName = detectedPart or "Head"
-applyDirectSpecialMesh(character, targetName, obj.MeshId, obj.TextureId, obj.Scale)
-end
-elseif obj:IsA("BasePart") then
-local sm = obj:FindFirstChildOfClass("SpecialMesh")
-if sm and sm.MeshId ~= "" then
-local targetName = detectedPart or "Head"
-applyDirectSpecialMesh(character, targetName, sm.MeshId, sm.TextureId, sm.Scale)
-end
-elseif obj:IsA("Folder") or obj:IsA("Model") or obj:IsA("Configuration") then
-if objLower == "r6" and humanoid.RigType ~= Enum.HumanoidRigType.R6 then return end
-if objLower == "r15" and humanoid.RigType ~= Enum.HumanoidRigType.R15 then return end
-for _, child in ipairs(obj:GetChildren()) do
-parseAndApplyBodyAsset(character, head, humanoid, child, detectedPart)
+local propName = okInfo and info and AssetTypeToDescProp[info.AssetTypeId]
+if propName then
+local okR6, dummyR6 = pcall(function()
+local desc = Instance.new("HumanoidDescription")
+desc[propName] = assetId
+return Players:CreateHumanoidModelFromDescription(desc, Enum.HumanoidRigType.R6)
+end)
+if okR6 and dummyR6 then
+for _, cm in ipairs(dummyR6:GetChildren()) do
+if cm:IsA("CharacterMesh") then
+table.insert(result.R6, {
+BodyPart = cm.BodyPart,
+MeshId = cm.MeshId,
+BaseTextureId = cm.BaseTextureId,
+OverlayTextureId = cm.OverlayTextureId
+})
 end
 end
+dummyR6:Destroy()
+end
+local okR15, dummyR15 = pcall(function()
+local desc = Instance.new("HumanoidDescription")
+desc[propName] = assetId
+return Players:CreateHumanoidModelFromDescription(desc, Enum.HumanoidRigType.R15)
+end)
+if okR15 and dummyR15 then
+for _, dPart in ipairs(dummyR15:GetChildren()) do
+if dPart:IsA("MeshPart") and dPart.MeshId ~= "" then
+table.insert(result.R15, {
+PartName = dPart.Name,
+MeshId = dPart.MeshId,
+TextureID = dPart.TextureID
+})
+end
+end
+dummyR15:Destroy()
+end
+end
+-- Фоллбэк для UGC-голов и нестандартных частей
+if #result.R6 == 0 and #result.R15 == 0 then
+local raw = fetchRawAsset(assetId)
+if raw then
+local allItems = {raw}
+for _, desc in ipairs(raw:GetDescendants()) do
+table.insert(allItems, desc)
+end
+for _, obj in ipairs(allItems) do
+if obj:IsA("CharacterMesh") then
+table.insert(result.R6, {
+BodyPart = obj.BodyPart,
+MeshId = obj.MeshId,
+BaseTextureId = obj.BaseTextureId,
+OverlayTextureId = obj.OverlayTextureId
+})
+elseif obj:IsA("MeshPart") and obj.MeshId ~= "" then
+table.insert(result.R15, {
+PartName = obj.Name,
+MeshId = obj.MeshId,
+TextureID = obj.TextureID
+})
+elseif obj:IsA("SpecialMesh") and obj.MeshId ~= "" then
+local pName = obj.Parent and obj.Parent.Name or "Head"
+local target = NameToTargetPart[pName:lower():gsub("%s+", "")] or "Head"
+table.insert(result.Special, {
+TargetName = target,
+MeshId = obj.MeshId,
+TextureId = obj.TextureId,
+Scale = obj.Scale
+})
+end
+end
+end
+end
+LoadingBodyParts[assetId] = nil
+ParsedBodyDataCache[assetId] = result
+if onReady then onReady(result) end
+if rebuildLoadout then rebuildLoadout() end
+if renderTab then renderTab() end
+end)
 end
 local function updateAllBodyModifications(character)
 local head = character:FindFirstChild("Head")
 local humanoid = character:FindFirstChildOfClass("Humanoid")
 if not head or not humanoid then return end
+local isR15 = (humanoid.RigType == Enum.HumanoidRigType.R15)
 for _, part in ipairs(character:GetChildren()) do
 if part:IsA("BasePart") then
 local dm = part:FindFirstChild("HubDirectMesh")
 if dm then dm:Destroy() end
 end
 end
-for _, origCM in ipairs(OriginalBodyBackup.CharacterMeshes) do
-local exists = false
 for _, child in ipairs(character:GetChildren()) do
-if child:IsA("CharacterMesh") and child.BodyPart == origCM.BodyPart then
-exists = true
+if child:IsA("CharacterMesh") and child:GetAttribute("HubBodyMesh") then
+child:Destroy()
+end
+end
+for bodyPartEnum, origCM in pairs(OriginalBodyBackup.CharacterMeshes) do
+local hasMesh = false
+for _, child in ipairs(character:GetChildren()) do
+if child:IsA("CharacterMesh") and child.BodyPart == bodyPartEnum then
+hasMesh = true
 break
 end
 end
-if not exists then
+if not hasMesh then
 origCM:Clone().Parent = character
-end
-end
-for _, child in ipairs(character:GetChildren()) do
-if child:IsA("MeshPart") and child:GetAttribute("HubModifiedR15") then
-local origPart = OriginalBodyBackup.R15Meshes[child.Name]
-if origPart then
-pcall(function() child:ApplyMesh(origPart) end)
-end
-child:SetAttribute("HubModifiedR15", nil)
 end
 end
 head.Transparency = OriginalBodyBackup.HeadTransparency
@@ -413,20 +590,31 @@ hm.TextureId = OriginalBodyBackup.HeadMesh.TextureId
 hm.Scale = OriginalBodyBackup.HeadMesh.Scale
 end
 end
+-- Мгновенное наложение из кэша без создания 3D-моделей
 for id, enabled in pairs(ActiveLoadout.BodyParts) do
 if enabled then
-local asset = getAssetAsync(id)
-if asset then
-parseAndApplyBodyAsset(character, head, humanoid, asset, nil)
+local cached = ParsedBodyDataCache[id]
+if cached then
+applyCachedBodyData(character, isR15, cached)
+else
+fetchAndCacheBodyPartAsync(id)
 end
 end
 end
 if ActiveLoadout.Korblox then
+if isR15 then
+applyDirectSpecialMesh(character, "RightUpperLeg", "101851696", "101851254", Vector3.new(1, 1, 1))
+applyDirectSpecialMesh(character, "RightLowerLeg", "1095708", "", Vector3.new(0.001, 0.001, 0.001))
+applyDirectSpecialMesh(character, "RightFoot", "1095708", "", Vector3.new(0.001, 0.001, 0.001))
+else
 applyDirectSpecialMesh(character, "Right Leg", "101851696", "101851254", Vector3.new(1, 1, 1))
+end
 end
 if ActiveLoadout.Face then
 local faceAsset = getAssetAsync(ActiveLoadout.Face)
-if faceAsset and faceAsset:IsA("Decal") then
+if faceAsset then
+local decal = faceAsset:IsA("Decal") and faceAsset or faceAsset:FindFirstChildWhichIsA("Decal", true)
+if decal then
 for _, child in ipairs(head:GetChildren()) do
 if child:IsA("SurfaceAppearance") or child:IsA("Decal") then
 child:Destroy()
@@ -435,8 +623,9 @@ end
 local newFace = Instance.new("Decal")
 newFace.Name = "face"
 newFace.Face = Enum.NormalId.Front
-newFace.Texture = faceAsset.Texture
+newFace.Texture = decal.Texture
 newFace.Parent = head
+end
 end
 else
 local curFace = head:FindFirstChild("face") or head:FindFirstChildOfClass("Decal")
@@ -476,16 +665,17 @@ end
 local origShirt = character:FindFirstChildOfClass("Shirt")
 if ActiveLoadout.Shirt then
 local asset = getAssetAsync(ActiveLoadout.Shirt)
-if asset and asset:IsA("Shirt") then
+local shirtObj = asset and (asset:IsA("Shirt") and asset or asset:FindFirstChildWhichIsA("Shirt", true))
+if shirtObj then
 if origShirt then
 if origShirt:GetAttribute("OrigTemplate") == nil then
 origShirt:SetAttribute("OrigTemplate", origShirt.ShirtTemplate)
 end
-origShirt.ShirtTemplate = asset.ShirtTemplate
+origShirt.ShirtTemplate = shirtObj.ShirtTemplate
 else
 local newS = Instance.new("Shirt")
 newS.Name = "HubCustomShirt"
-newS.ShirtTemplate = asset.ShirtTemplate
+newS.ShirtTemplate = shirtObj.ShirtTemplate
 newS.Parent = character
 end
 end
@@ -498,16 +688,17 @@ end
 local origPants = character:FindFirstChildOfClass("Pants")
 if ActiveLoadout.Pants then
 local asset = getAssetAsync(ActiveLoadout.Pants)
-if asset and asset:IsA("Pants") then
+local pantsObj = asset and (asset:IsA("Pants") and asset or asset:FindFirstChildWhichIsA("Pants", true))
+if pantsObj then
 if origPants then
 if origPants:GetAttribute("OrigTemplate") == nil then
 origPants:SetAttribute("OrigTemplate", origPants.PantsTemplate)
 end
-origPants.PantsTemplate = asset.PantsTemplate
+origPants.PantsTemplate = pantsObj.PantsTemplate
 else
 local newP = Instance.new("Pants")
 newP.Name = "HubCustomPants"
-newP.PantsTemplate = asset.PantsTemplate
+newP.PantsTemplate = pantsObj.PantsTemplate
 newP.Parent = character
 end
 end
@@ -536,8 +727,9 @@ if not backpack then return end
 for id, enabled in pairs(ActiveLoadout.Gears) do
 if enabled then
 local asset = getAssetAsync(id)
-if asset and asset:IsA("Tool") then
-local gearClone = asset:Clone()
+local toolObj = asset and (asset:IsA("Tool") and asset or asset:FindFirstChildWhichIsA("Tool", true))
+if toolObj then
+local gearClone = toolObj:Clone()
 gearClone:SetAttribute("HubGear", true)
 for _, desc in ipairs(gearClone:GetDescendants()) do
 if desc:IsA("BasePart") then
@@ -552,8 +744,9 @@ end
 end
 end
 local function applyAccessoryObject(character, humanoid, obj, itemId)
-if obj:IsA("Accessory") or obj:IsA("Hat") then
-local handle = obj:FindFirstChild("Handle")
+local acc = (obj:IsA("Accessory") or obj:IsA("Hat")) and obj or obj:FindFirstChildWhichIsA("Accessory", true) or obj:FindFirstChildWhichIsA("Hat", true)
+if acc then
+local handle = acc:FindFirstChild("Handle")
 if handle then
 local clone = handle:Clone()
 clone.Name = "HubVisualAcc"
@@ -577,13 +770,6 @@ part = clone,
 attName = attName,
 offset = offset
 })
-end
-elseif obj:IsA("Folder") or obj:IsA("Model") then
-local lowerName = obj.Name:lower()
-if lowerName == "r6" and humanoid.RigType ~= Enum.HumanoidRigType.R6 then return end
-if lowerName == "r15" and humanoid.RigType ~= Enum.HumanoidRigType.R15 then return end
-for _, child in ipairs(obj:GetChildren()) do
-applyAccessoryObject(character, humanoid, child, itemId)
 end
 end
 end
@@ -626,46 +812,36 @@ data.part.Transparency = 1
 end
 end
 end)
-local function onCharacterReady(char)
-if not player:HasAppearanceLoaded() then
-player.CharacterAppearanceLoaded:Wait()
-end
-task.wait(0.25)
-saveOriginalBodyBackup(char)
-rebuildLoadout()
-end
-if player.Character then
-task.spawn(onCharacterReady, player.Character)
-end
-player.CharacterAdded:Connect(onCharacterReady)
 -- ==========================================
--- CONFIG SYSTEM
+-- CONFIG SYSTEM (SINGLE-FILE + AUTO-LOAD)
 -- ==========================================
-local CONFIG_FOLDER = "VisualAvatarHub_Configs"
-local MemoryConfigs = {}
-if hasFileSupport and not isfolder(CONFIG_FOLDER) then
-pcall(function() makefolder(CONFIG_FOLDER) end)
+local SavedConfigsMap = {}
+local function loadAllConfigsFromDisk()
+if not hasFileSupport or not isfile(ALL_CONFIGS_FILE) then return end
+pcall(function()
+local raw = readfile(ALL_CONFIGS_FILE)
+local decoded = HttpService:JSONDecode(raw)
+if type(decoded) == "table" then
+SavedConfigsMap = decoded
 end
+end)
+end
+local function saveAllConfigsToDisk()
+if not hasFileSupport then return end
+pcall(function()
+writefile(ALL_CONFIGS_FILE, HttpService:JSONEncode(SavedConfigsMap))
+end)
+end
+loadAllConfigsFromDisk()
 local function saveConfig(name)
-name = name:gsub("[^%w_%-%s]", "")
-if name == "" then return false end
-local accStr = {}
-for k, v in pairs(ActiveLoadout.Accessories) do
-if v then accStr[tostring(k)] = true end
-end
-local offStr = {}
-for k, v in pairs(ActiveLoadout.AccessoryOffsets) do
-offStr[tostring(k)] = v
-end
-local gearStr = {}
-for k, v in pairs(ActiveLoadout.Gears) do
-if v then gearStr[tostring(k)] = true end
-end
-local bodyStr = {}
-for k, v in pairs(ActiveLoadout.BodyParts) do
-if v then bodyStr[tostring(k)] = true end
-end
-local dataToSave = {
+name = tostring(name or ""):gsub("[^%w_%-%s]", ""):match("^%s*(.-)%s*$")
+if not name or name == "" then return false end
+local accStr, offStr, gearStr, bodyStr = {}, {}, {}, {}
+for k, v in pairs(ActiveLoadout.Accessories) do if v then accStr[tostring(k)] = true end end
+for k, v in pairs(ActiveLoadout.AccessoryOffsets) do offStr[tostring(k)] = v end
+for k, v in pairs(ActiveLoadout.Gears) do if v then gearStr[tostring(k)] = true end end
+for k, v in pairs(ActiveLoadout.BodyParts) do if v then bodyStr[tostring(k)] = true end end
+SavedConfigsMap[name] = {
 Accessories = accStr,
 AccessoryOffsets = offStr,
 Gears = gearStr,
@@ -676,49 +852,28 @@ Pants = ActiveLoadout.Pants,
 Korblox = ActiveLoadout.Korblox,
 Headless = ActiveLoadout.Headless
 }
-local json = HttpService:JSONEncode(dataToSave)
-MemoryConfigs[name] = json
-if hasFileSupport then
-pcall(function()
-writefile(CONFIG_FOLDER .. "/" .. name .. ".json", json)
-end)
-end
+saveAllConfigsToDisk()
 return true
 end
 local function loadConfig(name)
-local json = MemoryConfigs[name]
-if hasFileSupport then
-local path = CONFIG_FOLDER .. "/" .. name .. ".json"
-if isfile(path) then
-pcall(function() json = readfile(path) end)
-end
-end
-if not json then return false end
-local ok, decoded = pcall(function() return HttpService:JSONDecode(json) end)
-if not ok or not decoded then return false end
+if not name or name == "" then return false end
+local decoded = SavedConfigsMap[name]
+if type(decoded) ~= "table" then return false end
 table.clear(ActiveLoadout.Accessories)
 table.clear(ActiveLoadout.AccessoryOffsets)
 table.clear(ActiveLoadout.Gears)
 table.clear(ActiveLoadout.BodyParts)
 if decoded.Accessories then
-for k, v in pairs(decoded.Accessories) do
-if v then ActiveLoadout.Accessories[tonumber(k)] = true end
-end
+for k, v in pairs(decoded.Accessories) do if v then ActiveLoadout.Accessories[tonumber(k)] = true end end
 end
 if decoded.AccessoryOffsets then
-for k, v in pairs(decoded.AccessoryOffsets) do
-ActiveLoadout.AccessoryOffsets[tonumber(k)] = tonumber(v)
-end
+for k, v in pairs(decoded.AccessoryOffsets) do ActiveLoadout.AccessoryOffsets[tonumber(k)] = tonumber(v) end
 end
 if decoded.Gears then
-for k, v in pairs(decoded.Gears) do
-if v then ActiveLoadout.Gears[tonumber(k)] = true end
-end
+for k, v in pairs(decoded.Gears) do if v then ActiveLoadout.Gears[tonumber(k)] = true end end
 end
 if decoded.BodyParts then
-for k, v in pairs(decoded.BodyParts) do
-if v then ActiveLoadout.BodyParts[tonumber(k)] = true end
-end
+for k, v in pairs(decoded.BodyParts) do if v then ActiveLoadout.BodyParts[tonumber(k)] = true end end
 end
 ActiveLoadout.Face = decoded.Face
 ActiveLoadout.Shirt = decoded.Shirt
@@ -729,32 +884,50 @@ rebuildLoadout()
 return true
 end
 local function deleteConfig(name)
-MemoryConfigs[name] = nil
-if hasFileSupport and delfile then
-local path = CONFIG_FOLDER .. "/" .. name .. ".json"
-if isfile(path) then
-pcall(function() delfile(path) end)
+SavedConfigsMap[name] = nil
+if AutoLoadConfigName == name then
+AutoLoadConfigName = nil
+saveSettingsToDisk()
 end
-end
+saveAllConfigsToDisk()
 end
 local function getSavedConfigNames()
-local namesMap = {}
-for k, _ in pairs(MemoryConfigs) do namesMap[k] = true end
-if hasFileSupport then
-pcall(function()
-for _, file in ipairs(listfiles(CONFIG_FOLDER)) do
-local fileName = file:match("([^/\]+)%.json$")
-if fileName then namesMap[fileName] = true end
-end
-end)
-end
 local list = {}
-for name, _ in pairs(namesMap) do table.insert(list, name) end
+for name, _ in pairs(SavedConfigsMap) do
+table.insert(list, name)
+end
 table.sort(list)
 return list
 end
+if AutoLoadConfigName then
+loadConfig(AutoLoadConfigName)
+end
+-- Предзагружаем данные всех сохраненных в Added частей тела в фоне при старте
+for _, item in ipairs(CustomItemsList) do
+if item.Type == "BodyPart" then
+fetchAndCacheBodyPartAsync(item.ID)
+end
+end
+local function onCharacterReady(char)
+if not player:HasAppearanceLoaded() then
+player.CharacterAppearanceLoaded:Wait()
+end
+task.wait(0.35)
+saveOriginalBodyBackup(char)
+rebuildLoadout()
+task.delay(1, function()
+if player.Character == char then
+saveOriginalBodyBackup(char)
+rebuildLoadout()
+end
+end)
+end
+if player.Character then
+task.spawn(onCharacterReady, player.Character)
+end
+player.CharacterAdded:Connect(onCharacterReady)
 -- ==========================================
--- UI
+-- UI (HIDDEN BY DEFAULT, OPENS ON L)
 -- ==========================================
 local guiParent = (gethui and gethui()) or CoreGui
 local oldGui = guiParent:FindFirstChild("VisualAvatarHubClean")
@@ -768,6 +941,7 @@ MainFrame.Size = UDim2.new(0, 580, 0, 385)
 MainFrame.Position = UDim2.new(0.5, -290, 0.5, -192)
 MainFrame.BackgroundColor3 = Color3.fromRGB(13, 14, 18)
 MainFrame.BorderSizePixel = 0
+MainFrame.Visible = false
 MainFrame.Parent = ScreenGui
 Instance.new("UICorner", MainFrame).CornerRadius = UDim.new(0, 10)
 local MainStroke = Instance.new("UIStroke", MainFrame)
@@ -1095,15 +1269,17 @@ upBtn.MouseButton1Click:Connect(function() adjustY(0.05) end)
 end
 end
 local function createConfigRow(cfgName)
+local isAuto = (AutoLoadConfigName == cfgName)
 local row = Instance.new("Frame")
 row.Size = UDim2.new(1, 0, 0, 38)
-row.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
+row.BackgroundColor3 = isAuto and Color3.fromRGB(22, 32, 38) or Color3.fromRGB(20, 22, 28)
 row.BorderSizePixel = 0
 row.Parent = ContentScroll
 Instance.new("UICorner", row).CornerRadius = UDim.new(0, 7)
-Instance.new("UIStroke", row).Color = Color3.fromRGB(34, 37, 46)
+local stroke = Instance.new("UIStroke", row)
+stroke.Color = isAuto and Color3.fromRGB(56, 116, 235) or Color3.fromRGB(34, 37, 46)
 local lbl = Instance.new("TextLabel")
-lbl.Size = UDim2.new(1, -135, 1, 0)
+lbl.Size = UDim2.new(1, -205, 1, 0)
 lbl.Position = UDim2.new(0, 12, 0, 0)
 lbl.BackgroundTransparency = 1
 lbl.Text = cfgName
@@ -1111,10 +1287,30 @@ lbl.TextColor3 = Color3.fromRGB(235, 240, 248)
 lbl.Font = Enum.Font.GothamSemibold
 lbl.TextSize = 12
 lbl.TextXAlignment = Enum.TextXAlignment.Left
+lbl.TextTruncate = Enum.TextTruncate.AtEnd
 lbl.Parent = row
+local autoBtn = Instance.new("TextButton")
+autoBtn.Size = UDim2.new(0, 68, 0, 24)
+autoBtn.Position = UDim2.new(1, -184, 0.5, -12)
+autoBtn.BackgroundColor3 = isAuto and Color3.fromRGB(42, 138, 96) or Color3.fromRGB(32, 35, 45)
+autoBtn.Text = isAuto and "Auto: ON" or "Auto: OFF"
+autoBtn.TextColor3 = isAuto and Color3.new(1, 1, 1) or Color3.fromRGB(165, 175, 195)
+autoBtn.Font = Enum.Font.GothamBold
+autoBtn.TextSize = 10
+autoBtn.Parent = row
+Instance.new("UICorner", autoBtn).CornerRadius = UDim.new(0, 5)
+autoBtn.MouseButton1Click:Connect(function()
+if AutoLoadConfigName == cfgName then
+AutoLoadConfigName = nil
+else
+AutoLoadConfigName = cfgName
+end
+saveSettingsToDisk()
+renderTab()
+end)
 local loadBtn = Instance.new("TextButton")
-loadBtn.Size = UDim2.new(0, 76, 0, 24)
-loadBtn.Position = UDim2.new(1, -114, 0.5, -12)
+loadBtn.Size = UDim2.new(0, 72, 0, 24)
+loadBtn.Position = UDim2.new(1, -110, 0.5, -12)
 loadBtn.BackgroundColor3 = Color3.fromRGB(56, 116, 235)
 loadBtn.Text = "Load"
 loadBtn.TextColor3 = Color3.new(1, 1, 1)
@@ -1170,7 +1366,8 @@ end, item.ID, nil)
 end
 elseif currentTab == "Gears" then
 SectionTitle.Text = "Gear"
-for _, item in ipairs(Catalog.Gears) do
+for _, item in ipairs(Catalog.
+Gears) do
 local eq = ActiveLoadout.Gears[item.ID] == true
 local loading = LoadingAssets[item.ID] == true
 createCard(item.Name, "ID: " .. item.ID, eq, loading, function()
@@ -1194,7 +1391,7 @@ else
 for _, item in ipairs(CustomItemsList) do
 local isEq = false
 local isAcc = (item.Type == "Accessory")
-local loading = LoadingAssets[item.ID] == true
+local loading = (LoadingAssets[item.ID] == true) or (LoadingBodyParts[item.ID] == true)
 if isAcc then
 isEq = ActiveLoadout.Accessories[item.ID] == true
 elseif item.Type == "Gear" then
@@ -1253,7 +1450,7 @@ end
 end
 end
 elseif currentTab == "Special" then
-SectionTitle.Text = "Korblox & Headless (R6)"
+SectionTitle.Text = "Korblox & Headless"
 for _, item in ipairs(Catalog.Special) do
 local eq = ActiveLoadout[item.Key] == true
 createCard(item.Name, nil, eq, false, function()
@@ -1281,9 +1478,11 @@ return
 end
 getAssetAsync(item.ID, function(asset)
 if not asset then return end
-if asset:IsA("Shirt") then
+local s = asset:IsA("Shirt") and asset or asset:FindFirstChildWhichIsA("Shirt", true)
+local p = asset:IsA("Pants") and asset or asset:FindFirstChildWhichIsA("Pants", true)
+if s then
 ActiveLoadout.Shirt = item.ID
-elseif asset:IsA("Pants") then
+elseif p then
 ActiveLoadout.Pants = item.ID
 end
 rebuildLoadout()
@@ -1311,30 +1510,37 @@ end
 end
 end
 end
-local function processEquipAsset(id, asset)
-if asset:IsA("Accessory") or asset:IsA("Hat") then
+local function processEquipAsset(id, asset, assetTypeId)
+if assetTypeId and AssetTypeToDescProp[assetTypeId] then
+ActiveLoadout.BodyParts[id] = true
+addOrUpdateCustomItemAsync(id, "BodyPart")
+fetchAndCacheBodyPartAsync(id)
+return true
+end
+if asset:IsA("Accessory") or asset:IsA("Hat") or asset:FindFirstChildWhichIsA("Accessory", true) or asset:FindFirstChildWhichIsA("Hat", true) then
 ActiveLoadout.Accessories[id] = true
 addOrUpdateCustomItemAsync(id, "Accessory")
 return true
-elseif asset:IsA("Tool") then
+elseif asset:IsA("Tool") or asset:FindFirstChildWhichIsA("Tool", true) then
 ActiveLoadout.Gears[id] = true
 addOrUpdateCustomItemAsync(id, "Gear")
 return true
-elseif asset:IsA("Decal") then
+elseif asset:IsA("Decal") or (asset:FindFirstChildWhichIsA("Decal", true) and not asset:FindFirstChildWhichIsA("CharacterMesh", true) and not asset:FindFirstChildWhichIsA("MeshPart", true)) then
 ActiveLoadout.Face = id
 addOrUpdateCustomItemAsync(id, "Face")
 return true
-elseif asset:IsA("Shirt") then
+elseif asset:IsA("Shirt") or asset:FindFirstChildWhichIsA("Shirt", true) then
 ActiveLoadout.Shirt = id
 addOrUpdateCustomItemAsync(id, "Shirt")
 return true
-elseif asset:IsA("Pants") then
+elseif asset:IsA("Pants") or asset:FindFirstChildWhichIsA("Pants", true) then
 ActiveLoadout.Pants = id
 addOrUpdateCustomItemAsync(id, "Pants")
 return true
 elseif asset:IsA("CharacterMesh") or asset:IsA("MeshPart") or asset:IsA("SpecialMesh") or asset:IsA("Folder") or asset:IsA("Model") or asset:IsA("Configuration") then
 ActiveLoadout.BodyParts[id] = true
 addOrUpdateCustomItemAsync(id, "BodyPart")
+fetchAndCacheBodyPartAsync(id)
 return true
 end
 return false
@@ -1355,9 +1561,22 @@ local id = tonumber(IdInput.Text)
 if not id then return end
 IdInput.Text = ""
 ApplyIdBtn.Text = "Loading..."
+task.spawn(function()
+local okInfo, info = pcall(function()
+return MarketplaceService:GetProductInfo(id)
+end)
+local assetTypeId = okInfo and info and info.AssetTypeId
+if assetTypeId and AssetTypeToDescProp[assetTypeId] then
+ActiveLoadout.BodyParts[id] = true
+addOrUpdateCustomItemAsync(id, "BodyPart", info and info.Name)
+fetchAndCacheBodyPartAsync(id)
+ApplyIdBtn.Text = "Equip ID"
+renderTab()
+return
+end
 getAssetAsync(id, function(asset)
 if asset then
-if processEquipAsset(id, asset) then
+if processEquipAsset(id, asset, assetTypeId) then
 ApplyIdBtn.Text = "Equip ID"
 rebuildLoadout()
 renderTab()
@@ -1374,11 +1593,25 @@ end)
 if okBundle and bundleInfo and bundleInfo.Items then
 for _, bItem in ipairs(bundleInfo.Items) do
 if bItem.Type == "Asset" and bItem.Id then
-getAssetAsync(bItem.Id, function(subAsset)
+local subId = bItem.Id
+task.spawn(function()
+local okSub, subInfo = pcall(function()
+return MarketplaceService:GetProductInfo(subId)
+end)
+local subType = okSub and subInfo and subInfo.AssetTypeId
+if subType and AssetTypeToDescProp[subType] then
+ActiveLoadout.BodyParts[subId] = true
+addOrUpdateCustomItemAsync(subId, "BodyPart", subInfo and subInfo.Name)
+fetchAndCacheBodyPartAsync(subId)
+renderTab()
+else
+getAssetAsync(subId, function(subAsset)
 if subAsset then
-processEquipAsset(bItem.Id, subAsset)
+processEquipAsset(subId, subAsset, subType)
 rebuildLoadout()
 renderTab()
+end
+end)
 end
 end)
 end
@@ -1393,6 +1626,7 @@ ApplyIdBtn.Text = "Equip ID"
 end
 end)
 end
+end)
 end)
 end)
 local tabs = {
