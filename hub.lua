@@ -6,6 +6,7 @@ local InsertService = game:GetService("InsertService")
 local MarketplaceService = game:GetService("MarketplaceService")
 local AssetService = game:GetService("AssetService")
 local UserInputService = game:GetService("UserInputService")
+local Stats = game:GetService("Stats")
 local HttpService = game:GetService("HttpService")
 local CoreGui = game:GetService("CoreGui")
 
@@ -185,7 +186,7 @@ local OriginalBodyBackup = {
 local AssetCache = {}
 local LoadingAssets = {}
 local RenderedAccessories = {}
-local ParsedBodyDataCache = {} -- Мгновенный кэш легких данных без 3D-моделей
+local ParsedBodyDataCache = {}
 local LoadingBodyParts = {}
 local rebuildLoadout
 
@@ -254,7 +255,8 @@ local function fetchRawAsset(id)
     end)
     if ok1 and type(objs) == "table" and #objs > 0 then
         if #objs == 1 then
-            return objs[1]
+            local firstObj = table.unpack(objs, 1, 1)
+            return firstObj
         else
             local folder = Instance.new("Folder")
             folder.Name = "AssetContainer_" .. tostring(id)
@@ -301,7 +303,6 @@ local function getAssetAsync(id, onLoaded)
 
     return nil
 end
-
 local function clearRenderedAccessories()
 for _, data in ipairs(RenderedAccessories) do
 if data.part then data.part:Destroy() end
@@ -317,14 +318,18 @@ end
 -- ZERO-LAG BODY & BUNDLE ENGINE
 -- ==========================================
 local AssetTypeToDescProp = {
-[17] = "Head",
-[27] = "Torso",
-[28] = "RightArm",
-[29] = "LeftArm",
-[30] = "LeftLeg",
-[31] = "RightLeg",
-[79] = "Head",
+["17"] = "Head",
+["27"] = "Torso",
+["28"] = "RightArm",
+["29"] = "LeftArm",
+["30"] = "LeftLeg",
+["31"] = "RightLeg",
+["79"] = "Head",
 }
+local function getBodyDescProp(assetTypeId)
+if not assetTypeId then return nil end
+return AssetTypeToDescProp[tostring(assetTypeId)]
+end
 local BodyPartEnumToR6Name = {
 [Enum.BodyPart.Head] = "Head",
 [Enum.BodyPart.Torso] = "Torso",
@@ -456,7 +461,6 @@ end
 end
 end
 end
--- Фоновая загрузка и кэширование легких данных без пролагов при клике
 local function fetchAndCacheBodyPartAsync(assetId, onReady)
 assetId = tonumber(assetId)
 if not assetId then return end
@@ -471,7 +475,7 @@ local result = {R6 = {}, R15 = {}, Special = {}}
 local okInfo, info = pcall(function()
 return MarketplaceService:GetProductInfo(assetId)
 end)
-local propName = okInfo and info and AssetTypeToDescProp[info.AssetTypeId]
+local propName = okInfo and info and getBodyDescProp(info.AssetTypeId)
 if propName then
 local okR6, dummyR6 = pcall(function()
 local desc = Instance.new("HumanoidDescription")
@@ -509,7 +513,6 @@ end
 dummyR15:Destroy()
 end
 end
--- Фоллбэк для UGC-голов и нестандартных частей
 if #result.R6 == 0 and #result.R15 == 0 then
 local raw = fetchRawAsset(assetId)
 if raw then
@@ -590,7 +593,6 @@ hm.TextureId = OriginalBodyBackup.HeadMesh.TextureId
 hm.Scale = OriginalBodyBackup.HeadMesh.Scale
 end
 end
--- Мгновенное наложение из кэша без создания 3D-моделей
 for id, enabled in pairs(ActiveLoadout.BodyParts) do
 if enabled then
 local cached = ParsedBodyDataCache[id]
@@ -902,7 +904,6 @@ end
 if AutoLoadConfigName then
 loadConfig(AutoLoadConfigName)
 end
--- Предзагружаем данные всех сохраненных в Added частей тела в фоне при старте
 for _, item in ipairs(CustomItemsList) do
 if item.Type == "BodyPart" then
 fetchAndCacheBodyPartAsync(item.ID)
@@ -927,85 +928,356 @@ task.spawn(onCharacterReady, player.Character)
 end
 player.CharacterAdded:Connect(onCharacterReady)
 -- ==========================================
--- UI (HIDDEN BY DEFAULT, OPENS ON L)
+-- DASHBOARD UI (CLOUD + SWOOSH "A" LOGO + ROUNDED CORNERS)
 -- ==========================================
+local Theme = {
+WindowBg = Color3.fromRGB(16, 16, 19),
+TitleBarBg = Color3.fromRGB(20, 20, 24),
+NavBarBg = Color3.fromRGB(24, 24, 29),
+TabActiveBg = Color3.fromRGB(36, 36, 43),
+CardBg = Color3.fromRGB(23, 23, 27),
+CardActiveBg = Color3.fromRGB(31, 31, 37),
+InputBg = Color3.fromRGB(13, 13, 16),
+Border = Color3.fromRGB(42, 42, 49),
+BorderActive = Color3.fromRGB(125, 125, 140),
+TextPrimary = Color3.fromRGB(240, 240, 245),
+TextMuted = Color3.fromRGB(135, 135, 146),
+AccentOrange = Color3.fromRGB(220, 150, 75),
+AccentGreen = Color3.fromRGB(75, 185, 115),
+BtnPrimary = Color3.fromRGB(44, 44, 52),
+BtnActive = Color3.fromRGB(235, 235, 240),
+DangerBg = Color3.fromRGB(38, 22, 25),
+DangerText = Color3.fromRGB(240, 95, 100)
+}
 local guiParent = (gethui and gethui()) or CoreGui
-local oldGui = guiParent:FindFirstChild("VisualAvatarHubClean")
+local oldGui = guiParent:FindFirstChild("DashboardAvatarHub")
 if oldGui then oldGui:Destroy() end
 local ScreenGui = Instance.new("ScreenGui")
-ScreenGui.Name = "VisualAvatarHubClean"
+ScreenGui.Name = "DashboardAvatarHub"
 ScreenGui.ResetOnSpawn = false
 ScreenGui.Parent = guiParent
 local MainFrame = Instance.new("Frame")
-MainFrame.Size = UDim2.new(0, 580, 0, 385)
-MainFrame.Position = UDim2.new(0.5, -290, 0.5, -192)
-MainFrame.BackgroundColor3 = Color3.fromRGB(13, 14, 18)
+MainFrame.Size = UDim2.new(0, 660, 0, 460)
+MainFrame.Position = UDim2.new(0.5, -330, 0.5, -230)
+MainFrame.BackgroundColor3 = Theme.WindowBg
 MainFrame.BorderSizePixel = 0
 MainFrame.Visible = false
+MainFrame.ClipsDescendants = true
 MainFrame.Parent = ScreenGui
-Instance.new("UICorner", MainFrame).CornerRadius = UDim.new(0, 10)
+Instance.new("UICorner", MainFrame).CornerRadius = UDim.new(0, 11)
 local MainStroke = Instance.new("UIStroke", MainFrame)
-MainStroke.Color = Color3.fromRGB(36, 39, 48)
-MainStroke.Thickness = 1
-local Sidebar = Instance.new("Frame")
-Sidebar.Size = UDim2.new(0, 156, 1, 0)
-Sidebar.BackgroundColor3 = Color3.fromRGB(18, 19, 24)
-Sidebar.BorderSizePixel = 0
-Sidebar.Parent = MainFrame
-Instance.new("UICorner", Sidebar).CornerRadius = UDim.new(0, 10)
-local SideLine = Instance.new("Frame")
-SideLine.Size = UDim2.new(0, 1, 1, 0)
-SideLine.Position = UDim2.new(1, 0, 0, 0)
-SideLine.BackgroundColor3 = Color3.fromRGB(32, 35, 44)
-SideLine.BorderSizePixel = 0
-SideLine.Parent = Sidebar
-local BrandTitle = Instance.new("TextLabel")
-BrandTitle.Size = UDim2.new(1, -24, 0, 24)
-BrandTitle.Position = UDim2.new(0, 14, 0, 14)
-BrandTitle.BackgroundTransparency = 1
-BrandTitle.Text = "AVATAR CHANGER"
-BrandTitle.TextColor3 = Color3.fromRGB(245, 247, 255)
-BrandTitle.Font = Enum.Font.GothamBlack
-BrandTitle.TextSize = 13
-BrandTitle.TextXAlignment = Enum.TextXAlignment.Left
-BrandTitle.Parent = Sidebar
-local BrandSub = Instance.new("TextLabel")
-BrandSub.Size = UDim2.new(1, -24, 0, 14)
-BrandSub.Position = UDim2.new(0, 14, 0, 34)
-BrandSub.BackgroundTransparency = 1
-BrandSub.Text = "Visual Client Edition"
-BrandSub.TextColor3 = Color3.fromRGB(105, 112, 130)
-BrandSub.Font = Enum.Font.GothamMedium
-BrandSub.TextSize = 10
-BrandSub.TextXAlignment = Enum.TextXAlignment.Left
-BrandSub.Parent = Sidebar
-local NavContainer = Instance.new("Frame")
-NavContainer.Size = UDim2.new(1, -16, 1, -155)
-NavContainer.Position = UDim2.new(0, 8, 0, 62)
-NavContainer.BackgroundTransparency = 1
-NavContainer.Parent = Sidebar
-local NavLayout = Instance.new("UIListLayout")
-NavLayout.Padding = UDim.new(0, 4)
-NavLayout.Parent = NavContainer
+MainStroke.Color = Theme.Border
+MainStroke.Thickness = 1.2
+-- 1. TOP WINDOW HEADER (CLOUD LEFT, SWOOSH "A" LOGO CENTER, CLOSE "✕" RIGHT)
+local TitleBar = Instance.new("Frame")
+TitleBar.Size = UDim2.new(1, 0, 0, 34)
+TitleBar.BackgroundColor3 = Theme.TitleBarBg
+TitleBar.BorderSizePixel = 0
+TitleBar.Parent = MainFrame
+Instance.new("UICorner", TitleBar).CornerRadius = UDim.new(0, 11)
+-- Перекрываем нижние скругления TitleBar, чтобы стык с NavBar был ровным
+local TitleBottomPatch = Instance.new("Frame")
+TitleBottomPatch.Size = UDim2.new(1, 0, 0, 12)
+TitleBottomPatch.Position = UDim2.new(0, 0, 1, -12)
+TitleBottomPatch.BackgroundColor3 = Theme.TitleBarBg
+TitleBottomPatch.BorderSizePixel = 0
+TitleBottomPatch.Parent = TitleBar
+local TitleDivider = Instance.new("Frame")
+TitleDivider.Size = UDim2.new(1, 0, 0, 1)
+TitleDivider.Position = UDim2.new(0, 0, 1, 0)
+TitleDivider.BackgroundColor3 = Theme.Border
+TitleDivider.BorderSizePixel = 0
+TitleDivider.ZIndex = 3
+TitleDivider.Parent = TitleBar
+-- Иконка облака слева
+--- 1. TOP WINDOW HEADER (CLOUD LEFT, LOGO CENTER, CLOSE RIGHT)
+local TitleBar = Instance.new("Frame")
+TitleBar.Size = UDim2.new(1, 0, 0, 34)
+TitleBar.BackgroundColor3 = Theme.TitleBarBg
+TitleBar.BorderSizePixel = 0
+TitleBar.Parent = MainFrame
+Instance.new("UICorner", TitleBar).CornerRadius = UDim.new(0, 11)
+
+local TitleBottomPatch = Instance.new("Frame")
+TitleBottomPatch.Size = UDim2.new(1, 0, 0, 12)
+TitleBottomPatch.Position = UDim2.new(0, 0, 1, -12)
+TitleBottomPatch.BackgroundColor3 = Theme.TitleBarBg
+TitleBottomPatch.BorderSizePixel = 0
+TitleBottomPatch.Parent = TitleBar
+
+local TitleDivider = Instance.new("Frame")
+TitleDivider.Size = UDim2.new(1, 0, 0, 1)
+TitleDivider.Position = UDim2.new(0, 0, 1, 0)
+TitleDivider.BackgroundColor3 = Theme.Border
+TitleDivider.BorderSizePixel = 0
+TitleDivider.ZIndex = 3
+TitleDivider.Parent = TitleBar
+
+-- Белое облако слева
+local CloudImg = Instance.new("ImageLabel")
+CloudImg.Size = UDim2.new(0, 20, 0, 20)
+CloudImg.Position = UDim2.new(0, 12, 0.5, -10)
+CloudImg.BackgroundTransparency = 1
+CloudImg.Image = "rbxassetid://6031302918"
+CloudImg.ImageColor3 = Color3.fromRGB(235, 235, 242)
+CloudImg.ScaleType = Enum.ScaleType.Fit
+CloudImg.ZIndex = 4
+CloudImg.Parent = TitleBar
+
+-- Твой логотип logo.png по центру (без обрезки ссылки)
+local p1 = "https://githubusercontent.com"
+local p2 = "xivivideqq-ai/avatar-changer/"
+local p3 = "main/logo.png"
+local LOGO_URL = p1 .. p2 .. p3
+
+local LogoImg = Instance.new("ImageLabel")
+LogoImg.Size = UDim2.new(0, 22, 0, 22)
+LogoImg.Position = UDim2.new(0.5, -11, 0.5, -11)
+LogoImg.BackgroundTransparency = 1
+LogoImg.ScaleType = Enum.ScaleType.Fit
+LogoImg.ZIndex = 4
+LogoImg.Parent = TitleBar
+
+local FallbackLogo = Instance.new("TextLabel")
+FallbackLogo.Size = UDim2.new(1, 0, 1, 0)
+FallbackLogo.BackgroundTransparency = 1
+FallbackLogo.Text = "A"
+FallbackLogo.TextColor3 = Color3.fromRGB(245, 245, 250)
+FallbackLogo.Font = Enum.Font.GothamBlack
+FallbackLogo.TextSize = 16
+FallbackLogo.ZIndex = 4
+FallbackLogo.Parent = LogoImg
+
+task.spawn(function()
+    if getcustomasset and writefile then
+        local fileName = "AvatarHub_Logo_v4.png"
+        local ok, imgData = pcall(function()
+            return game:HttpGet(LOGO_URL)
+        end)
+        if ok and imgData and #imgData > 200 then
+            writefile(fileName, imgData)
+            LogoImg.Image = getcustomasset(fileName)
+            FallbackLogo.Visible = false
+        end
+    end
+end)
+
+-- Компактный крестик справа
+local CloseBtn = Instance.new("TextButton")
+CloseBtn.Size = UDim2.new(0, 20, 0, 20)
+CloseBtn.Position = UDim2.new(1, -28, 0.5, -10)
+CloseBtn.BackgroundTransparency = 1
+CloseBtn.Text = ""
+CloseBtn.ZIndex = 3
+CloseBtn.Parent = TitleBar
+
+local Line1 = Instance.new("Frame")
+Line1.Size = UDim2.new(0, 11, 0, 2)
+Line1.Position = UDim2.new(0.5, -5, 0.5, -1)
+Line1.Rotation = 45
+Line1.BackgroundColor3 = Color3.fromRGB(220, 220, 228)
+Line1.BorderSizePixel = 0
+Line1.ZIndex = 4
+Line1.Parent = CloseBtn
+Instance.new("UICorner", Line1).CornerRadius = UDim.new(1, 0)
+
+local Line2 = Instance.new("Frame")
+Line2.Size = UDim2.new(0, 11, 0, 2)
+Line2.Position = UDim2.new(0.5, -5, 0.5, -1)
+Line2.Rotation = -45
+Line2.BackgroundColor3 = Color3.fromRGB(220, 220, 228)
+Line2.BorderSizePixel = 0
+Line2.ZIndex = 4
+Line2.Parent = CloseBtn
+Instance.new("UICorner", Line2).CornerRadius = UDim.new(1, 0)
+
+CloseBtn.MouseButton1Click:Connect(function()
+    MainFrame.Visible = false
+end)
+
+-- 2. NAVIGATION TAB BAR (UNDER TITLE BAR)
+local NavBar = Instance.new("Frame")
+NavBar.Size = UDim2.new(1, 0, 0, 40)
+NavBar.Position = UDim2.new(0, 0, 0, 35)
+NavBar.BackgroundColor3 = Theme.NavBarBg
+NavBar.BorderSizePixel = 0
+NavBar.Parent = MainFrame
+local NavDivider = Instance.new("Frame")
+NavDivider.Size = UDim2.new(1, 0, 0, 1)
+NavDivider.Position = UDim2.new(0, 0, 1, 0)
+NavDivider.BackgroundColor3 = Theme.Border
+NavDivider.BorderSizePixel = 0
+NavDivider.Parent = NavBar
+local TabStrip = Instance.new("Frame")
+TabStrip.Size = UDim2.new(1, -165, 1, 0)
+TabStrip.Position = UDim2.new(0, 12, 0, 0)
+TabStrip.BackgroundTransparency = 1
+TabStrip.Parent = NavBar
+local TabLayout = Instance.new("UIListLayout")
+TabLayout.FillDirection = Enum.FillDirection.Horizontal
+TabLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+TabLayout.Padding = UDim.new(0, 5)
+TabLayout.Parent = TabStrip
+-- Профиль пользователя справа в панели вкладок
+local ProfileBox = Instance.new("Frame")
+ProfileBox.Size = UDim2.new(0, 138, 0, 28)
+ProfileBox.Position = UDim2.new(1, -150, 0.5, -14)
+ProfileBox.BackgroundColor3 = Theme.WindowBg
+ProfileBox.BorderSizePixel = 0
+ProfileBox.Parent = NavBar
+Instance.new("UICorner", ProfileBox).CornerRadius = UDim.new(0, 6)
+Instance.new("UIStroke", ProfileBox).Color = Theme.Border
+local AvatarImg = Instance.new("ImageLabel")
+AvatarImg.Size = UDim2.new(0, 20, 0, 20)
+AvatarImg.Position = UDim2.new(0, 5, 0.5, -10)
+AvatarImg.BackgroundColor3 = Theme.TabActiveBg
+AvatarImg.Parent = ProfileBox
+Instance.new("UICorner", AvatarImg).CornerRadius = UDim.new(1, 0)
+task.spawn(function()
+local ok, thumb = pcall(function()
+return Players:GetUserThumbnailAsync(player.UserId, Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.Size48x48)
+end)
+if ok and thumb then
+AvatarImg.Image = thumb
+end
+end)
+local UserLbl = Instance.new("TextLabel")
+UserLbl.Size = UDim2.new(1, -32, 1, 0)
+UserLbl.Position = UDim2.new(0, 30, 0, 0)
+UserLbl.BackgroundTransparency = 1
+UserLbl.Text = player.Name
+UserLbl.TextColor3 = Theme.TextPrimary
+UserLbl.Font = Enum.Font.GothamMedium
+UserLbl.TextSize = 11
+UserLbl.TextXAlignment = Enum.TextXAlignment.Left
+UserLbl.TextTruncate = Enum.TextTruncate.AtEnd
+UserLbl.Parent = ProfileBox
+-- 3. SUBHEADER & INPUT BAR
+local ActionBar = Instance.new("Frame")
+ActionBar.Size = UDim2.new(1, -28, 0, 32)
+ActionBar.Position = UDim2.new(0, 14, 0, 84)
+ActionBar.BackgroundTransparency = 1
+ActionBar.Parent = MainFrame
+local SectionHeader = Instance.new("TextLabel")
+SectionHeader.Size = UDim2.new(0, 180, 1, 0)
+SectionHeader.BackgroundTransparency = 1
+SectionHeader.Text = "LIMITED ACCESSORIES"
+SectionHeader.TextColor3 = Theme.TextMuted
+SectionHeader.Font = Enum.Font.GothamBold
+SectionHeader.TextSize = 11
+SectionHeader.TextXAlignment = Enum.TextXAlignment.Left
+SectionHeader.Parent = ActionBar
+local IdInput = Instance.new("TextBox")
+IdInput.Size = UDim2.new(1, -276, 1, 0)
+IdInput.Position = UDim2.new(0, 184, 0, 0)
+IdInput.BackgroundColor3 = Theme.InputBg
+IdInput.PlaceholderText = "Enter Asset, Bundle, Body Part or Face ID..."
+IdInput.PlaceholderColor3 = Theme.TextMuted
+IdInput.Text = ""
+IdInput.TextColor3 = Theme.TextPrimary
+IdInput.Font = Enum.Font.GothamMedium
+IdInput.TextSize = 11
+IdInput.ClearTextOnFocus = false
+IdInput.Parent = ActionBar
+Instance.new("UICorner", IdInput).CornerRadius = UDim.new(0, 6)
+Instance.new("UIStroke", IdInput).Color = Theme.Border
+local ApplyIdBtn = Instance.new("TextButton")
+ApplyIdBtn.Size = UDim2.new(0, 84, 1, 0)
+ApplyIdBtn.Position = UDim2.new(1, -84, 0, 0)
+ApplyIdBtn.BackgroundColor3 = Theme.TabActiveBg
+ApplyIdBtn.Text = "Equip ID"
+ApplyIdBtn.TextColor3 = Theme.TextPrimary
+ApplyIdBtn.Font = Enum.Font.GothamBold
+ApplyIdBtn.TextSize = 11
+ApplyIdBtn.Parent = ActionBar
+Instance.new("UICorner", ApplyIdBtn).CornerRadius = UDim.new(0, 6)
+Instance.new("UIStroke", ApplyIdBtn).Color = Theme.BorderActive
+-- 4. MAIN SCROLL AREA
+local ContentScroll = Instance.new("ScrollingFrame")
+ContentScroll.Size = UDim2.new(1, -28, 1, -164)
+ContentScroll.Position = UDim2.new(0, 14, 0, 124)
+ContentScroll.BackgroundTransparency = 1
+ContentScroll.BorderSizePixel = 0
+ContentScroll.ScrollBarThickness = 2
+ContentScroll.ScrollBarImageColor3 = Theme.BorderActive
+ContentScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+ContentScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+ContentScroll.Parent = MainFrame
+local ContentLayout = Instance.new("UIListLayout")
+ContentLayout.Padding = UDim.new(0, 6)
+ContentLayout.Parent = ContentScroll
+local ContentPad = Instance.new("UIPadding")
+ContentPad.PaddingBottom = UDim.new(0, 6)
+ContentPad.PaddingTop = UDim.new(0, 1)
+ContentPad.PaddingLeft = UDim.new(0, 1)
+ContentPad.PaddingRight = UDim.new(0, 4)
+ContentPad.Parent = ContentScroll
+-- 5. BOTTOM STATUS BAR (ROUNDED CORNERS + DRAGGABLE)
+local BottomBar = Instance.new("Frame")
+BottomBar.Size = UDim2.new(1, 0, 0, 32)
+BottomBar.Position = UDim2.new(0, 0, 1, -32)
+BottomBar.BackgroundColor3 = Theme.TitleBarBg
+BottomBar.BorderSizePixel = 0
+BottomBar.Parent = MainFrame
+Instance.new("UICorner", BottomBar).CornerRadius = UDim.new(0, 11)
+local BottomTopPatch = Instance.new("Frame")
+BottomTopPatch.Size = UDim2.new(1, 0, 0, 12)
+BottomTopPatch.Position = UDim2.new(0, 0, 0, 0)
+BottomTopPatch.BackgroundColor3 = Theme.TitleBarBg
+BottomTopPatch.BorderSizePixel = 0
+BottomTopPatch.Parent = BottomBar
+local BottomLine = Instance.new("Frame")
+BottomLine.Size = UDim2.new(1, 0, 0, 1)
+BottomLine.BackgroundColor3 = Theme.Border
+BottomLine.BorderSizePixel = 0
+BottomLine.ZIndex = 3
+BottomLine.Parent = BottomBar
+local StatsLbl = Instance.new("TextLabel")
+StatsLbl.Size = UDim2.new(0, 320, 1, 0)
+StatsLbl.Position = UDim2.new(0, 14, 0, 0)
+StatsLbl.BackgroundTransparency = 1
+StatsLbl.Text = "Avg. Ping: 0 ms   FPS: 60   Version: 2.0.2"
+StatsLbl.TextColor3 = Theme.TextMuted
+StatsLbl.Font = Enum.Font.GothamMedium
+StatsLbl.TextSize = 10
+StatsLbl.TextXAlignment = Enum.TextXAlignment.Left
+StatsLbl.ZIndex = 3
+StatsLbl.Parent = BottomBar
+task.spawn(function()
+local frames = 0
+local lastTick = tick()
+RunService.RenderStepped:Connect(function()
+frames = frames + 1
+local now = tick()
+if now - lastTick >= 1 then
+local fps = math.floor(frames / (now - lastTick) + 0.5)
+frames = 0
+lastTick = now
+local ping = 0
+pcall(function()
+ping = math.floor(Stats.Network.ServerStatsItem["Data Ping"]:GetValue())
+end)
+StatsLbl.Text = string.format("Avg. Ping: %d ms   FPS: %d   Version: 2.0.2", ping, fps)
+end
+end)
+end)
 local BindBtn = Instance.new("TextButton")
-BindBtn.Size = UDim2.new(1, -16, 0, 28)
-BindBtn.Position = UDim2.new(0, 8, 1, -72)
-BindBtn.BackgroundColor3 = Color3.fromRGB(24, 27, 35)
-BindBtn.Text = "Menu Bind: " .. ToggleKeybind.Name
-BindBtn.TextColor3 = Color3.fromRGB(185, 195, 215)
+BindBtn.Size = UDim2.new(0, 100, 0, 20)
+BindBtn.Position = UDim2.new(1, -206, 0.5, -10)
+BindBtn.BackgroundColor3 = Theme.WindowBg
+BindBtn.Text = "Bind: " .. ToggleKeybind.Name
+BindBtn.TextColor3 = Theme.TextPrimary
 BindBtn.Font = Enum.Font.GothamSemibold
-BindBtn.TextSize = 11
-BindBtn.Parent = Sidebar
-Instance.new("UICorner", BindBtn).CornerRadius = UDim.new(0, 6)
-local BindStroke = Instance.new("UIStroke", BindBtn)
-BindStroke.Color = Color3.fromRGB(40, 44, 56)
-BindStroke.Thickness = 1
+BindBtn.TextSize = 10
+BindBtn.ZIndex = 3
+BindBtn.Parent = BottomBar
+Instance.new("UICorner", BindBtn).CornerRadius = UDim.new(0, 5)
+Instance.new("UIStroke", BindBtn).Color = Theme.Border
 BindBtn.MouseButton1Click:Connect(function()
 if isBindingKey then return end
 isBindingKey = true
-BindBtn.Text = "Press any key..."
-BindBtn.TextColor3 = Color3.fromRGB(115, 175, 255)
-BindStroke.Color = Color3.fromRGB(56, 116, 235)
+BindBtn.Text = "Press key..."
+BindBtn.TextColor3 = Theme.AccentOrange
 end)
 UserInputService.InputBegan:Connect(function(input, gameProcessed)
 if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
@@ -1015,9 +1287,8 @@ ToggleKeybind = input.KeyCode
 saveSettingsToDisk()
 end
 isBindingKey = false
-BindBtn.Text = "Menu Bind: " .. ToggleKeybind.Name
-BindBtn.TextColor3 = Color3.fromRGB(185, 195, 215)
-BindStroke.Color = Color3.fromRGB(40, 44, 56)
+BindBtn.Text = "Bind: " .. ToggleKeybind.Name
+BindBtn.TextColor3 = Theme.TextPrimary
 return
 end
 if not gameProcessed and input.KeyCode == ToggleKeybind then
@@ -1025,18 +1296,17 @@ MainFrame.Visible = not MainFrame.Visible
 end
 end)
 local ResetBtn = Instance.new("TextButton")
-ResetBtn.Size = UDim2.new(1, -16, 0, 30)
-ResetBtn.Position = UDim2.new(0, 8, 1, -38)
-ResetBtn.BackgroundColor3 = Color3.fromRGB(28, 20, 24)
-ResetBtn.Text = "Reset Outfit"
-ResetBtn.TextColor3 = Color3.fromRGB(235, 95, 105)
-ResetBtn.Font = Enum.Font.GothamSemibold
-ResetBtn.TextSize = 11
-ResetBtn.Parent = Sidebar
-Instance.new("UICorner", ResetBtn).CornerRadius = UDim.new(0, 6)
-local ResetStroke = Instance.new("UIStroke", ResetBtn)
-ResetStroke.Color = Color3.fromRGB(70, 32, 38)
-ResetStroke.Thickness = 1
+ResetBtn.Size = UDim2.new(0, 88, 0, 20)
+ResetBtn.Position = UDim2.new(1, -98, 0.5, -10)
+ResetBtn.BackgroundColor3 = Theme.DangerBg
+ResetBtn.Text = "Reset Avatar"
+ResetBtn.TextColor3 = Theme.DangerText
+ResetBtn.Font = Enum.Font.GothamBold
+ResetBtn.TextSize = 10
+ResetBtn.ZIndex = 3
+ResetBtn.Parent = BottomBar
+Instance.new("UICorner", ResetBtn).CornerRadius = UDim.new(0, 5)
+Instance.new("UIStroke", ResetBtn).Color = Color3.fromRGB(85, 35, 38)
 local currentTab = "Accessories"
 ResetBtn.MouseButton1Click:Connect(function()
 table.clear(ActiveLoadout.Accessories)
@@ -1051,90 +1321,7 @@ ActiveLoadout.Pants = nil
 rebuildLoadout()
 if renderTab then renderTab() end
 end)
-local RightArea = Instance.new("Frame")
-RightArea.Size = UDim2.new(1, -157, 1, 0)
-RightArea.Position = UDim2.new(0, 157, 0, 0)
-RightArea.BackgroundTransparency = 1
-RightArea.Parent = MainFrame
-local HeaderBar = Instance.new("Frame")
-HeaderBar.Size = UDim2.new(1, 0, 0, 42)
-HeaderBar.BackgroundTransparency = 1
-HeaderBar.Parent = RightArea
-local HeaderLine = Instance.new("Frame")
-HeaderLine.Size = UDim2.new(1, 0, 0, 1)
-HeaderLine.Position = UDim2.new(0, 0, 1, 0)
-HeaderLine.BackgroundColor3 = Color3.fromRGB(32, 35, 44)
-HeaderLine.BorderSizePixel = 0
-HeaderLine.Parent = HeaderBar
-local SectionTitle = Instance.new("TextLabel")
-SectionTitle.Size = UDim2.new(1, -60, 1, 0)
-SectionTitle.Position = UDim2.new(0, 16, 0, 0)
-SectionTitle.BackgroundTransparency = 1
-SectionTitle.Text = "Limited"
-SectionTitle.TextColor3 = Color3.fromRGB(230, 235, 245)
-SectionTitle.Font = Enum.Font.GothamBold
-SectionTitle.TextSize = 13
-SectionTitle.TextXAlignment = Enum.TextXAlignment.Left
-SectionTitle.Parent = HeaderBar
-local CloseBtn = Instance.new("TextButton")
-CloseBtn.Size = UDim2.new(0, 26, 0, 26)
-CloseBtn.Position = UDim2.new(1, -36, 0.5, -13)
-CloseBtn.BackgroundColor3 = Color3.fromRGB(26, 28, 36)
-CloseBtn.Text = "X"
-CloseBtn.TextColor3 = Color3.fromRGB(170, 178, 195)
-CloseBtn.Font = Enum.Font.GothamBold
-CloseBtn.TextSize = 12
-CloseBtn.Parent = HeaderBar
-Instance.new("UICorner", CloseBtn).CornerRadius = UDim.new(0, 6)
-CloseBtn.MouseButton1Click:Connect(function()
-MainFrame.Visible = false
-end)
-local ContentScroll = Instance.new("ScrollingFrame")
-ContentScroll.Size = UDim2.new(1, -24, 1, -98)
-ContentScroll.Position = UDim2.new(0, 12, 0, 50)
-ContentScroll.BackgroundTransparency = 1
-ContentScroll.BorderSizePixel = 0
-ContentScroll.ScrollBarThickness = 2
-ContentScroll.ScrollBarImageColor3 = Color3.fromRGB(75, 85, 110)
-ContentScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
-ContentScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
-ContentScroll.Parent = RightArea
-local ContentLayout = Instance.new("UIListLayout")
-ContentLayout.Padding = UDim.new(0, 6)
-ContentLayout.Parent = ContentScroll
-local ContentPad = Instance.new("UIPadding")
-ContentPad.PaddingBottom = UDim.new(0, 6)
-ContentPad.Parent = ContentScroll
-local BottomBar = Instance.new("Frame")
-BottomBar.Size = UDim2.new(1, -24, 0, 32)
-BottomBar.Position = UDim2.new(0, 12, 1, -40)
-BottomBar.BackgroundTransparency = 1
-BottomBar.Parent = RightArea
-local IdInput = Instance.new("TextBox")
-IdInput.Size = UDim2.new(1, -94, 1, 0)
-IdInput.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
-IdInput.PlaceholderText = "Enter Asset, Bundle, Body Part or Face ID..."
-IdInput.PlaceholderColor3 = Color3.fromRGB(95, 102, 120)
-IdInput.Text = ""
-IdInput.TextColor3 = Color3.fromRGB(235, 240, 250)
-IdInput.Font = Enum.Font.GothamMedium
-IdInput.TextSize = 11
-IdInput.ClearTextOnFocus = false
-IdInput.Parent = BottomBar
-Instance.new("UICorner", IdInput).CornerRadius = UDim.new(0, 6)
-local InputStroke = Instance.new("UIStroke", IdInput)
-InputStroke.Color = Color3.fromRGB(38, 42, 54)
-InputStroke.Thickness = 1
-local ApplyIdBtn = Instance.new("TextButton")
-ApplyIdBtn.Size = UDim2.new(0, 86, 1, 0)
-ApplyIdBtn.Position = UDim2.new(1, -86, 0, 0)
-ApplyIdBtn.BackgroundColor3 = Color3.fromRGB(56, 116, 235)
-ApplyIdBtn.Text = "Equip ID"
-ApplyIdBtn.TextColor3 = Color3.new(1, 1, 1)
-ApplyIdBtn.Font = Enum.Font.GothamBold
-ApplyIdBtn.TextSize = 11
-ApplyIdBtn.Parent = BottomBar
-Instance.new("UICorner", ApplyIdBtn).CornerRadius = UDim.new(0, 6)
+-- Перетаскивание окна за верхнюю шапку, панель вкладок, низ и бока
 local function makeDraggable(dragTarget, moveTarget)
 local dragging, dragStart, startPos
 dragTarget.InputBegan:Connect(function(input)
@@ -1154,19 +1341,21 @@ UserInputService.InputEnded:Connect(function(input)
 if input.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
 end)
 end
-makeDraggable(Sidebar, MainFrame)
-makeDraggable(HeaderBar, MainFrame)
+makeDraggable(MainFrame, MainFrame)
+makeDraggable(TitleBar, MainFrame)
+makeDraggable(NavBar, MainFrame)
+makeDraggable(BottomBar, MainFrame)
 local function createCard(title, subInfo, isEquipped, isLoading, onClick, itemIdForHeight, onDeleteCustom)
 local row = Instance.new("Frame")
-row.Size = UDim2.new(1, 0, 0, 38)
-row.BackgroundColor3 = isEquipped and Color3.fromRGB(22, 36, 32) or Color3.fromRGB(20, 22, 28)
+row.Size = UDim2.new(1, 0, 0, 42)
+row.BackgroundColor3 = isEquipped and Theme.CardActiveBg or Theme.CardBg
 row.BorderSizePixel = 0
 row.Parent = ContentScroll
 Instance.new("UICorner", row).CornerRadius = UDim.new(0, 7)
 local stroke = Instance.new("UIStroke", row)
-stroke.Color = isEquipped and Color3.fromRGB(48, 130, 98) or Color3.fromRGB(34, 37, 46)
+stroke.Color = isEquipped and Theme.BorderActive or Theme.Border
 stroke.Thickness = 1
-local rightReserved = 86
+local rightReserved = 92
 if isEquipped and itemIdForHeight then rightReserved = rightReserved + 96 end
 if onDeleteCustom then rightReserved = rightReserved + 32 end
 local clickArea = Instance.new("TextButton")
@@ -1176,11 +1365,11 @@ clickArea.Text = ""
 clickArea.Parent = row
 clickArea.MouseButton1Click:Connect(onClick)
 local lbl = Instance.new("TextLabel")
-lbl.Size = UDim2.new(1, -12, 0, 18)
-lbl.Position = UDim2.new(0, 12, 0, subInfo and 4 or 10)
+lbl.Size = UDim2.new(1, -16, 0, 18)
+lbl.Position = UDim2.new(0, 14, 0, subInfo and 5 or 12)
 lbl.BackgroundTransparency = 1
 lbl.Text = title
-lbl.TextColor3 = Color3.fromRGB(235, 240, 248)
+lbl.TextColor3 = Theme.TextPrimary
 lbl.Font = Enum.Font.GothamSemibold
 lbl.TextSize = 12
 lbl.TextXAlignment = Enum.TextXAlignment.Left
@@ -1188,51 +1377,51 @@ lbl.TextTruncate = Enum.TextTruncate.AtEnd
 lbl.Parent = clickArea
 if subInfo then
 local subLbl = Instance.new("TextLabel")
-subLbl.Size = UDim2.new(1, -12, 0, 12)
-subLbl.Position = UDim2.new(0, 12, 0, 22)
+subLbl.Size = UDim2.new(1, -16, 0, 12)
+subLbl.Position = UDim2.new(0, 14, 0, 24)
 subLbl.BackgroundTransparency = 1
 subLbl.Text = subInfo
-subLbl.TextColor3 = Color3.fromRGB(100, 108, 125)
+subLbl.TextColor3 = Theme.TextMuted
 subLbl.Font = Enum.Font.GothamMedium
 subLbl.TextSize = 10
 subLbl.TextXAlignment = Enum.TextXAlignment.Left
 subLbl.Parent = clickArea
 end
-local cursorX = -8
+local cursorX = -10
 if onDeleteCustom then
 local delBtn = Instance.new("TextButton")
 delBtn.Size = UDim2.new(0, 24, 0, 24)
 delBtn.Position = UDim2.new(1, cursorX - 24, 0.5, -12)
-delBtn.BackgroundColor3 = Color3.fromRGB(45, 24, 28)
+delBtn.BackgroundColor3 = Theme.DangerBg
 delBtn.Text = "X"
-delBtn.TextColor3 = Color3.fromRGB(235, 95, 105)
+delBtn.TextColor3 = Theme.DangerText
 delBtn.Font = Enum.Font.GothamBold
-delBtn.TextSize = 11
+delBtn.TextSize = 10
 delBtn.Parent = row
 Instance.new("UICorner", delBtn).CornerRadius = UDim.new(0, 5)
 delBtn.MouseButton1Click:Connect(onDeleteCustom)
 cursorX = cursorX - 30
 end
 local badgeBtn = Instance.new("TextButton")
-badgeBtn.Size = UDim2.new(0, 72, 0, 24)
-badgeBtn.Position = UDim2.new(1, cursorX - 72, 0.5, -12)
-badgeBtn.BackgroundColor3 = isLoading and Color3.fromRGB(70, 60, 25) or (isEquipped and Color3.fromRGB(42, 138, 96) or Color3.fromRGB(32, 35, 45))
+badgeBtn.Size = UDim2.new(0, 76, 0, 24)
+badgeBtn.Position = UDim2.new(1, cursorX - 76, 0.5, -12)
+badgeBtn.BackgroundColor3 = isLoading and Color3.fromRGB(65, 50, 28) or (isEquipped and Theme.BtnActive or Theme.BtnPrimary)
 badgeBtn.Text = isLoading and "Loading..." or (isEquipped and "Equipped" or "Equip")
-badgeBtn.TextColor3 = isLoading and Color3.fromRGB(255, 220, 110) or (isEquipped and Color3.new(1, 1, 1) or Color3.fromRGB(165, 175, 195))
+badgeBtn.TextColor3 = isLoading and Theme.AccentOrange or (isEquipped and Color3.fromRGB(16, 16, 18) or Theme.TextPrimary)
 badgeBtn.Font = Enum.Font.GothamBold
 badgeBtn.TextSize = 11
 badgeBtn.Parent = row
 Instance.new("UICorner", badgeBtn).CornerRadius = UDim.new(0, 5)
 badgeBtn.MouseButton1Click:Connect(onClick)
-cursorX = cursorX - 78
+cursorX = cursorX - 82
 if isEquipped and itemIdForHeight then
 local currentY = ActiveLoadout.AccessoryOffsets[itemIdForHeight] or 0
 local upBtn = Instance.new("TextButton")
 upBtn.Size = UDim2.new(0, 22, 0, 24)
 upBtn.Position = UDim2.new(1, cursorX - 22, 0.5, -12)
-upBtn.BackgroundColor3 = Color3.fromRGB(28, 46, 40)
+upBtn.BackgroundColor3 = Theme.BtnPrimary
 upBtn.Text = "+"
-upBtn.TextColor3 = Color3.new(1, 1, 1)
+upBtn.TextColor3 = Theme.TextPrimary
 upBtn.Font = Enum.Font.GothamBold
 upBtn.TextSize = 12
 upBtn.Parent = row
@@ -1243,7 +1432,7 @@ valLbl.Size = UDim2.new(0, 38, 0, 24)
 valLbl.Position = UDim2.new(1, cursorX - 38, 0.5, -12)
 valLbl.BackgroundTransparency = 1
 valLbl.Text = string.format("%.2f", currentY)
-valLbl.TextColor3 = Color3.fromRGB(165, 225, 195)
+valLbl.TextColor3 = Theme.TextMuted
 valLbl.Font = Enum.Font.GothamBold
 valLbl.TextSize = 10
 valLbl.Parent = row
@@ -1251,9 +1440,9 @@ cursorX = cursorX - 40
 local downBtn = Instance.new("TextButton")
 downBtn.Size = UDim2.new(0, 22, 0, 24)
 downBtn.Position = UDim2.new(1, cursorX - 22, 0.5, -12)
-downBtn.BackgroundColor3 = Color3.fromRGB(28, 46, 40)
+downBtn.BackgroundColor3 = Theme.BtnPrimary
 downBtn.Text = "-"
-downBtn.TextColor3 = Color3.new(1, 1, 1)
+downBtn.TextColor3 = Theme.TextPrimary
 downBtn.Font = Enum.Font.GothamBold
 downBtn.TextSize = 12
 downBtn.Parent = row
@@ -1271,30 +1460,30 @@ end
 local function createConfigRow(cfgName)
 local isAuto = (AutoLoadConfigName == cfgName)
 local row = Instance.new("Frame")
-row.Size = UDim2.new(1, 0, 0, 38)
-row.BackgroundColor3 = isAuto and Color3.fromRGB(22, 32, 38) or Color3.fromRGB(20, 22, 28)
+row.Size = UDim2.new(1, 0, 0, 42)
+row.BackgroundColor3 = isAuto and Theme.CardActiveBg or Theme.CardBg
 row.BorderSizePixel = 0
 row.Parent = ContentScroll
 Instance.new("UICorner", row).CornerRadius = UDim.new(0, 7)
 local stroke = Instance.new("UIStroke", row)
-stroke.Color = isAuto and Color3.fromRGB(56, 116, 235) or Color3.fromRGB(34, 37, 46)
+stroke.Color = isAuto and Theme.BorderActive or Theme.Border
 local lbl = Instance.new("TextLabel")
-lbl.Size = UDim2.new(1, -205, 1, 0)
-lbl.Position = UDim2.new(0, 12, 0, 0)
+lbl.Size = UDim2.new(1, -210, 1, 0)
+lbl.Position = UDim2.new(0, 14, 0, 0)
 lbl.BackgroundTransparency = 1
 lbl.Text = cfgName
-lbl.TextColor3 = Color3.fromRGB(235, 240, 248)
+lbl.TextColor3 = Theme.TextPrimary
 lbl.Font = Enum.Font.GothamSemibold
 lbl.TextSize = 12
 lbl.TextXAlignment = Enum.TextXAlignment.Left
 lbl.TextTruncate = Enum.TextTruncate.AtEnd
 lbl.Parent = row
 local autoBtn = Instance.new("TextButton")
-autoBtn.Size = UDim2.new(0, 68, 0, 24)
-autoBtn.Position = UDim2.new(1, -184, 0.5, -12)
-autoBtn.BackgroundColor3 = isAuto and Color3.fromRGB(42, 138, 96) or Color3.fromRGB(32, 35, 45)
+autoBtn.Size = UDim2.new(0, 70, 0, 24)
+autoBtn.Position = UDim2.new(1, -188, 0.5, -12)
+autoBtn.BackgroundColor3 = isAuto and Theme.AccentGreen or Theme.BtnPrimary
 autoBtn.Text = isAuto and "Auto: ON" or "Auto: OFF"
-autoBtn.TextColor3 = isAuto and Color3.new(1, 1, 1) or Color3.fromRGB(165, 175, 195)
+autoBtn.TextColor3 = isAuto and Color3.fromRGB(16, 16, 18) or Theme.TextPrimary
 autoBtn.Font = Enum.Font.GothamBold
 autoBtn.TextSize = 10
 autoBtn.Parent = row
@@ -1310,10 +1499,10 @@ renderTab()
 end)
 local loadBtn = Instance.new("TextButton")
 loadBtn.Size = UDim2.new(0, 72, 0, 24)
-loadBtn.Position = UDim2.new(1, -110, 0.5, -12)
-loadBtn.BackgroundColor3 = Color3.fromRGB(56, 116, 235)
+loadBtn.Position = UDim2.new(1, -112, 0.5, -12)
+loadBtn.BackgroundColor3 = Theme.BtnActive
 loadBtn.Text = "Load"
-loadBtn.TextColor3 = Color3.new(1, 1, 1)
+loadBtn.TextColor3 = Color3.fromRGB(16, 16, 18)
 loadBtn.Font = Enum.Font.GothamBold
 loadBtn.TextSize = 11
 loadBtn.Parent = row
@@ -1321,20 +1510,20 @@ Instance.new("UICorner", loadBtn).CornerRadius = UDim.new(0, 5)
 loadBtn.MouseButton1Click:Connect(function()
 if loadConfig(cfgName) then
 loadBtn.Text = "Loaded"
-loadBtn.BackgroundColor3 = Color3.fromRGB(42, 138, 96)
+loadBtn.BackgroundColor3 = Theme.AccentGreen
 task.wait(0.8)
 loadBtn.Text = "Load"
-loadBtn.BackgroundColor3 = Color3.fromRGB(56, 116, 235)
+loadBtn.BackgroundColor3 = Theme.BtnActive
 end
 end)
 local delBtn = Instance.new("TextButton")
-delBtn.Size = UDim2.new(0, 26, 0, 24)
-delBtn.Position = UDim2.new(1, -32, 0.5, -12)
-delBtn.BackgroundColor3 = Color3.fromRGB(45, 24, 28)
+delBtn.Size = UDim2.new(0, 24, 0, 24)
+delBtn.Position = UDim2.new(1, -34, 0.5, -12)
+delBtn.BackgroundColor3 = Theme.DangerBg
 delBtn.Text = "X"
-delBtn.TextColor3 = Color3.fromRGB(235, 95, 105)
+delBtn.TextColor3 = Theme.DangerText
 delBtn.Font = Enum.Font.GothamBold
-delBtn.TextSize = 11
+delBtn.TextSize = 10
 delBtn.Parent = row
 Instance.new("UICorner", delBtn).CornerRadius = UDim.new(0, 5)
 delBtn.MouseButton1Click:Connect(function()
@@ -1354,7 +1543,7 @@ IdInput.PlaceholderText = "Enter Asset, Bundle, Body Part or Face ID..."
 ApplyIdBtn.Text = "Equip ID"
 end
 if currentTab == "Accessories" then
-SectionTitle.Text = "Limited"
+SectionHeader.Text = "LIMITED ACCESSORIES"
 for _, item in ipairs(Catalog.Accessories) do
 local eq = ActiveLoadout.Accessories[item.ID] == true
 local loading = LoadingAssets[item.ID] == true
@@ -1365,9 +1554,8 @@ renderTab()
 end, item.ID, nil)
 end
 elseif currentTab == "Gears" then
-SectionTitle.Text = "Gear"
-for _, item in ipairs(Catalog.
-Gears) do
+SectionHeader.Text = "CLASSIC GEARS"
+for _, item in ipairs(Catalog.Gears) do
 local eq = ActiveLoadout.Gears[item.ID] == true
 local loading = LoadingAssets[item.ID] == true
 createCard(item.Name, "ID: " .. item.ID, eq, loading, function()
@@ -1377,13 +1565,13 @@ renderTab()
 end, nil, nil)
 end
 elseif currentTab == "Added" then
-SectionTitle.Text = "Added (" .. #CustomItemsList .. ")"
+SectionHeader.Text = "CUSTOM ADDED (" .. #CustomItemsList .. ")"
 if #CustomItemsList == 0 then
 local emptyLbl = Instance.new("TextLabel")
 emptyLbl.Size = UDim2.new(1, 0, 0, 40)
 emptyLbl.BackgroundTransparency = 1
-emptyLbl.Text = "No items added yet. Enter any ID below and click Equip ID."
-emptyLbl.TextColor3 = Color3.fromRGB(115, 122, 140)
+emptyLbl.Text = "No items added yet. Enter any ID above and click Equip ID."
+emptyLbl.TextColor3 = Theme.TextMuted
 emptyLbl.Font = Enum.Font.GothamMedium
 emptyLbl.TextSize = 11
 emptyLbl.Parent = ContentScroll
@@ -1450,7 +1638,7 @@ end
 end
 end
 elseif currentTab == "Special" then
-SectionTitle.Text = "Korblox & Headless"
+SectionHeader.Text = "KORBLOX & HEADLESS"
 for _, item in ipairs(Catalog.Special) do
 local eq = ActiveLoadout[item.Key] == true
 createCard(item.Name, nil, eq, false, function()
@@ -1460,7 +1648,7 @@ renderTab()
 end, nil, nil)
 end
 elseif currentTab == "Clothing" then
-SectionTitle.Text = "Clothing"
+SectionHeader.Text = "CLOTHING"
 for _, item in ipairs(Catalog.Clothing) do
 local eq = (ActiveLoadout.Shirt == item.ID) or (ActiveLoadout.Pants == item.ID)
 local loading = LoadingAssets[item.ID] == true
@@ -1492,14 +1680,14 @@ renderTab()
 end, nil, nil)
 end
 elseif currentTab == "Configs" then
-SectionTitle.Text = "Saved Configs"
+SectionHeader.Text = "SAVED CONFIGS"
 local configs = getSavedConfigNames()
 if #configs == 0 then
 local emptyLbl = Instance.new("TextLabel")
 emptyLbl.Size = UDim2.new(1, 0, 0, 40)
 emptyLbl.BackgroundTransparency = 1
-emptyLbl.Text = "No saved configs. Enter a name below and click Save."
-emptyLbl.TextColor3 = Color3.fromRGB(115, 122, 140)
+emptyLbl.Text = "No saved configs. Enter a name above and click Save."
+emptyLbl.TextColor3 = Theme.TextMuted
 emptyLbl.Font = Enum.Font.GothamMedium
 emptyLbl.TextSize = 11
 emptyLbl.Parent = ContentScroll
@@ -1511,7 +1699,7 @@ end
 end
 end
 local function processEquipAsset(id, asset, assetTypeId)
-if assetTypeId and AssetTypeToDescProp[assetTypeId] then
+if getBodyDescProp(assetTypeId) then
 ActiveLoadout.BodyParts[id] = true
 addOrUpdateCustomItemAsync(id, "BodyPart")
 fetchAndCacheBodyPartAsync(id)
@@ -1566,7 +1754,7 @@ local okInfo, info = pcall(function()
 return MarketplaceService:GetProductInfo(id)
 end)
 local assetTypeId = okInfo and info and info.AssetTypeId
-if assetTypeId and AssetTypeToDescProp[assetTypeId] then
+if getBodyDescProp(assetTypeId) then
 ActiveLoadout.BodyParts[id] = true
 addOrUpdateCustomItemAsync(id, "BodyPart", info and info.Name)
 fetchAndCacheBodyPartAsync(id)
@@ -1599,7 +1787,7 @@ local okSub, subInfo = pcall(function()
 return MarketplaceService:GetProductInfo(subId)
 end)
 local subType = okSub and subInfo and subInfo.AssetTypeId
-if subType and AssetTypeToDescProp[subType] then
+if getBodyDescProp(subType) then
 ActiveLoadout.BodyParts[subId] = true
 addOrUpdateCustomItemAsync(subId, "BodyPart", subInfo and subInfo.Name)
 fetchAndCacheBodyPartAsync(subId)
@@ -1630,32 +1818,35 @@ end)
 end)
 end)
 local tabs = {
-{Key = "Accessories", Label = "Limited"},
-{Key = "Gears", Label = "Gear"},
-{Key = "Added", Label = "Added"},
-{Key = "Special", Label = "Korblox & Headless"},
-{Key = "Clothing", Label = "Clothing"},
-{Key = "Configs", Label = "Configs"},
+{Key = "Accessories", Label = "Limited", Width = 68},
+{Key = "Gears", Label = "Gear", Width = 54},
+{Key = "Added", Label = "Added", Width = 62},
+{Key = "Special", Label = "Special", Width = 66},
+{Key = "Clothing", Label = "Clothing", Width = 72},
+{Key = "Configs", Label = "Configs", Width = 68},
 }
 local tabButtons = {}
 for _, t in ipairs(tabs) do
 local tBtn = Instance.new("TextButton")
-tBtn.Size = UDim2.new(1, 0, 0, 30)
-tBtn.BackgroundColor3 = (t.Key == currentTab) and Color3.fromRGB(56, 116, 235) or Color3.fromRGB(24, 26, 33)
-tBtn.Text = "  " .. t.Label
-tBtn.TextColor3 = (t.Key == currentTab) and Color3.new(1, 1, 1) or Color3.fromRGB(165, 172, 190)
+tBtn.Size = UDim2.new(0, t.Width, 0, 28)
+tBtn.BackgroundColor3 = (t.Key == currentTab) and Theme.TabActiveBg or Theme.NavBarBg
+tBtn.Text = t.Label
+tBtn.TextColor3 = (t.Key == currentTab) and Theme.TextPrimary or Theme.TextMuted
 tBtn.Font = Enum.Font.GothamSemibold
 tBtn.TextSize = 11
-tBtn.TextXAlignment = Enum.TextXAlignment.Left
-tBtn.Parent = NavContainer
+tBtn.Parent = TabStrip
 Instance.new("UICorner", tBtn).CornerRadius = UDim.new(0, 6)
-tabButtons[t.Key] = tBtn
+local tStroke = Instance.new("UIStroke", tBtn)
+tStroke.Color = (t.Key == currentTab) and Theme.Border or Theme.NavBarBg
+tStroke.Thickness = 1
+tabButtons[t.Key] = {Btn = tBtn, Stroke = tStroke}
 tBtn.MouseButton1Click:Connect(function()
 currentTab = t.Key
-for k, b in pairs(tabButtons) do
+for k, obj in pairs(tabButtons) do
 local active = (k == currentTab)
-b.BackgroundColor3 = active and Color3.fromRGB(56, 116, 235) or Color3.fromRGB(24, 26, 33)
-b.TextColor3 = active and Color3.new(1, 1, 1) or Color3.fromRGB(165, 172, 190)
+obj.Btn.BackgroundColor3 = active and Theme.TabActiveBg or Theme.NavBarBg
+obj.Btn.TextColor3 = active and Theme.TextPrimary or Theme.TextMuted
+obj.Stroke.Color = active and Theme.Border or Theme.NavBarBg
 end
 renderTab()
 end)
