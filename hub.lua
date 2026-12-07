@@ -160,11 +160,12 @@ local function removeCustomItem(id)
 end
 
 -- ==========================================
--- LOADOUT STATE & ORIGINAL BACKUP
+-- LOADOUT STATE & COLOR ENGINE
 -- ==========================================
 local ActiveLoadout = {
     Accessories = {},
     AccessoryOffsets = {},
+    ItemColors = {},
     Gears = {},
     BodyParts = {},
     Face = nil,
@@ -189,6 +190,20 @@ local RenderedAccessories = {}
 local ParsedBodyDataCache = {}
 local LoadingBodyParts = {}
 local rebuildLoadout
+
+local function color3ToHex(c)
+    return string.format("#%02X%02X%02X", math.floor(c.R * 255 + 0.5), math.floor(c.G * 255 + 0.5), math.floor(c.B * 255 + 0.5))
+end
+
+local function hexToColor3(hex)
+    if type(hex) ~= "string" then return Color3.fromRGB(255, 255, 255) end
+    hex = hex:gsub("#", "")
+    if #hex < 6 then return Color3.fromRGB(255, 255, 255) end
+    local r = tonumber(hex:sub(1, 2), 16) or 255
+    local g = tonumber(hex:sub(3, 4), 16) or 255
+    local b = tonumber(hex:sub(5, 6), 16) or 255
+    return Color3.fromRGB(r, g, b)
+end
 
 local function saveOriginalBodyBackup(character)
     table.clear(OriginalBodyBackup.SavedSurfaceAppearances)
@@ -281,27 +296,24 @@ local function getAssetAsync(id, onLoaded)
     id = tonumber(id)
     if not id then return nil end
     if AssetCache[id] then
-        if onLoaded then onLoaded(AssetCache[id]) end
-        return AssetCache[id]
-    end
-
-    if LoadingAssets[id] then return nil end
-    LoadingAssets[id] = true
-
-    task.spawn(function()
-        local asset = fetchRawAsset(id)
-        LoadingAssets[id] = nil
-        if asset then
-            AssetCache[id] = asset
-            if onLoaded then onLoaded(asset) end
-            if rebuildLoadout then rebuildLoadout() end
-            if renderTab then renderTab() end
-        else
-            if onLoaded then onLoaded(nil) end
-        end
-    end)
-
-    return nil
+if onLoaded then onLoaded(AssetCache[id]) end
+return AssetCache[id]
+end
+if LoadingAssets[id] then return nil end
+LoadingAssets[id] = true
+task.spawn(function()
+local asset = fetchRawAsset(id)
+LoadingAssets[id] = nil
+if asset then
+AssetCache[id] = asset
+if onLoaded then onLoaded(asset) end
+if rebuildLoadout then rebuildLoadout() end
+if renderTab then renderTab() end
+else
+if onLoaded then onLoaded(nil) end
+end
+end)
+return nil
 end
 local function clearRenderedAccessories()
 for _, data in ipairs(RenderedAccessories) do
@@ -314,8 +326,49 @@ obj:Destroy()
 end
 end
 end
+local function applyCustomColorToInstance(rootPart, colorCfg)
+if not rootPart or not colorCfg then return end
+local col1 = hexToColor3(colorCfg.c1)
+local col2 = colorCfg.twoColor and hexToColor3(colorCfg.c2 or colorCfg.c1) or col1
+local allParts = {rootPart}
+for _, d in ipairs(rootPart:GetDescendants()) do
+if d:IsA("BasePart") then
+table.insert(allParts, d)
+end
+end
+for _, part in ipairs(allParts) do
+for _, child in ipairs(part:GetChildren()) do
+if child:IsA("SurfaceAppearance") or child.Name == "HubTwoColorGlow" then
+child:Destroy()
+end
+end
+if part:IsA("MeshPart") then
+part.TextureID = ""
+part.Material = Enum.Material.SmoothPlastic
+part.Color = col1
+else
+part.Material = Enum.Material.SmoothPlastic
+part.Color = col1
+local sm = part:FindFirstChildOfClass("SpecialMesh")
+if sm then
+sm.TextureId = ""
+sm.VertexColor = Vector3.new(col1.R, col1.G, col1.B)
+end
+end
+end
+if colorCfg.twoColor then
+local hl = Instance.new("Highlight")
+hl.Name = "HubTwoColorGlow"
+hl.FillColor = col2
+hl.FillTransparency = 0.45
+hl.OutlineColor = col2
+hl.OutlineTransparency = 0.1
+hl.DepthMode = Enum.HighlightDepthMode.Occluded
+hl.Parent = rootPart
+end
+end
 -- ==========================================
--- ZERO-LAG BODY & BUNDLE ENGINE
+-- BODY & BUNDLE ENGINE (FROM YOUR SOURCE)
 -- ==========================================
 local AssetTypeToDescProp = {
 ["17"] = "Head",
@@ -385,18 +438,18 @@ return str
 end
 return "rbxassetid://" .. str
 end
-local function applyDirectSpecialMesh(character, partName, meshId, textureId, scale)
+local function applyDirectSpecialMesh(character, partName, meshId, textureId, scale, colorCfg)
 local part = character:FindFirstChild(partName)
 if not part or not part:IsA("BasePart") then return end
 if part:IsA("MeshPart") then
 for _, child in ipairs(part:GetChildren()) do
-if child:IsA("SurfaceAppearance") then
+if child:IsA("SurfaceAppearance") or child.Name == "HubTwoColorGlow" then
 child:Destroy()
 end
 end
 end
 for _, v in ipairs(part:GetChildren()) do
-if v:IsA("SpecialMesh") or v:IsA("CharacterMesh") then
+if v:IsA("SpecialMesh") or v:IsA("CharacterMesh") or v.Name == "HubTwoColorGlow" then
 v:Destroy()
 end
 end
@@ -413,11 +466,27 @@ local mesh = Instance.new("SpecialMesh")
 mesh.Name = "HubDirectMesh"
 mesh.MeshType = Enum.MeshType.FileMesh
 mesh.MeshId = formatAssetId(meshId)
-mesh.TextureId = formatAssetId(textureId)
+mesh.TextureId = colorCfg and "" or formatAssetId(textureId)
 mesh.Scale = scale or Vector3.new(1, 1, 1)
+if colorCfg then
+local c1 = hexToColor3(colorCfg.c1)
+mesh.VertexColor = Vector3.new(c1.R, c1.G, c1.B)
+part.Color = c1
+if colorCfg.twoColor then
+local c2 = hexToColor3(colorCfg.c2 or colorCfg.c1)
+local hl = Instance.new("Highlight")
+hl.Name = "HubTwoColorGlow"
+hl.FillColor = c2
+hl.FillTransparency = 0.45
+hl.OutlineColor = c2
+hl.OutlineTransparency = 0.1
+hl.DepthMode = Enum.HighlightDepthMode.Occluded
+hl.Parent = part
+end
+end
 mesh.Parent = part
 end
-local function equipR6MeshData(character, data)
+local function equipR6MeshData(character, data, colorCfg)
 for _, oldCm in ipairs(character:GetChildren()) do
 if oldCm:IsA("CharacterMesh") and oldCm.BodyPart == data.BodyPart then
 oldCm:Destroy()
@@ -428,6 +497,12 @@ local part = r6PartName and character:FindFirstChild(r6PartName)
 if part then
 local dm = part:FindFirstChild("HubDirectMesh")
 if dm then dm:Destroy() end
+local oldHl = part:FindFirstChild("HubTwoColorGlow")
+if oldHl then oldHl:Destroy() end
+end
+if colorCfg and r6PartName then
+applyDirectSpecialMesh(character, r6PartName, data.MeshId, "", Vector3.new(1, 1, 1), colorCfg)
+return
 end
 local cm = Instance.new("CharacterMesh")
 cm.BodyPart = data.BodyPart
@@ -437,16 +512,16 @@ cm.OverlayTextureId = data.OverlayTextureId
 cm:SetAttribute("HubBodyMesh", true)
 cm.Parent = character
 end
-local function applyCachedBodyData(character, isR15, cached)
+local function applyCachedBodyData(character, isR15, cached, colorCfg)
 if not cached then return end
 if not isR15 and cached.R6 then
 for _, entry in ipairs(cached.R6) do
-equipR6MeshData(character, entry)
+equipR6MeshData(character, entry, colorCfg)
 end
 elseif isR15 and cached.R15 then
 for _, entry in ipairs(cached.R15) do
 if character:FindFirstChild(entry.PartName) then
-applyDirectSpecialMesh(character, entry.PartName, entry.MeshId, entry.TextureID, Vector3.new(1, 1, 1))
+applyDirectSpecialMesh(character, entry.PartName, entry.MeshId, entry.TextureID, Vector3.new(1, 1, 1), colorCfg)
 end
 end
 elseif cached.Special then
@@ -456,7 +531,7 @@ if not isR15 and R15ToR6Map[target] then
 target = R15ToR6Map[target]
 end
 if character:FindFirstChild(target) then
-applyDirectSpecialMesh(character, target, entry.MeshId, entry.TextureId, entry.Scale)
+applyDirectSpecialMesh(character, target, entry.MeshId, entry.TextureId, entry.Scale, colorCfg)
 end
 end
 end
@@ -563,6 +638,8 @@ for _, part in ipairs(character:GetChildren()) do
 if part:IsA("BasePart") then
 local dm = part:FindFirstChild("HubDirectMesh")
 if dm then dm:Destroy() end
+local hl = part:FindFirstChild("HubTwoColorGlow")
+if hl then hl:Destroy() end
 end
 end
 for _, child in ipairs(character:GetChildren()) do
@@ -596,20 +673,22 @@ end
 for id, enabled in pairs(ActiveLoadout.BodyParts) do
 if enabled then
 local cached = ParsedBodyDataCache[id]
+local colorCfg = ActiveLoadout.ItemColors[id]
 if cached then
-applyCachedBodyData(character, isR15, cached)
+applyCachedBodyData(character, isR15, cached, colorCfg)
 else
 fetchAndCacheBodyPartAsync(id)
 end
 end
 end
 if ActiveLoadout.Korblox then
+local kColor = ActiveLoadout.ItemColors["Korblox"]
 if isR15 then
-applyDirectSpecialMesh(character, "RightUpperLeg", "101851696", "101851254", Vector3.new(1, 1, 1))
+applyDirectSpecialMesh(character, "RightUpperLeg", "101851696", "101851254", Vector3.new(1, 1, 1), kColor)
 applyDirectSpecialMesh(character, "RightLowerLeg", "1095708", "", Vector3.new(0.001, 0.001, 0.001))
 applyDirectSpecialMesh(character, "RightFoot", "1095708", "", Vector3.new(0.001, 0.001, 0.001))
 else
-applyDirectSpecialMesh(character, "Right Leg", "101851696", "101851254", Vector3.new(1, 1, 1))
+applyDirectSpecialMesh(character, "Right Leg", "101851696", "101851254", Vector3.new(1, 1, 1), kColor)
 end
 end
 if ActiveLoadout.Face then
@@ -733,12 +812,17 @@ local toolObj = asset and (asset:IsA("Tool") and asset or asset:FindFirstChildWh
 if toolObj then
 local gearClone = toolObj:Clone()
 gearClone:SetAttribute("HubGear", true)
+local colorCfg = ActiveLoadout.ItemColors[id]
 for _, desc in ipairs(gearClone:GetDescendants()) do
 if desc:IsA("BasePart") then
 desc.Anchored = false
 desc.CanCollide = false
 desc.Massless = true
 end
+end
+if colorCfg then
+local h = gearClone:FindFirstChild("Handle") or gearClone:FindFirstChildWhichIsA("BasePart", true)
+if h then applyCustomColorToInstance(h, colorCfg) end
 end
 gearClone.Parent = backpack
 end
@@ -756,6 +840,10 @@ clone.Anchored = true
 clone.CanCollide = false
 clone.CastShadow = false
 clone.Parent = camera
+local colorCfg = ActiveLoadout.ItemColors[itemId]
+if colorCfg then
+applyCustomColorToInstance(clone, colorCfg)
+end
 local accAtt = clone:FindFirstChildOfClass("Attachment")
 local attName = accAtt and accAtt.Name or "HatAttachment"
 local offset = accAtt and accAtt.CFrame:Inverse() or CFrame.new(0, 0, 0)
@@ -838,14 +926,16 @@ loadAllConfigsFromDisk()
 local function saveConfig(name)
 name = tostring(name or ""):gsub("[^%w_%-%s]", ""):match("^%s*(.-)%s*$")
 if not name or name == "" then return false end
-local accStr, offStr, gearStr, bodyStr = {}, {}, {}, {}
+local accStr, offStr, gearStr, bodyStr, colStr = {}, {}, {}, {}, {}
 for k, v in pairs(ActiveLoadout.Accessories) do if v then accStr[tostring(k)] = true end end
 for k, v in pairs(ActiveLoadout.AccessoryOffsets) do offStr[tostring(k)] = v end
 for k, v in pairs(ActiveLoadout.Gears) do if v then gearStr[tostring(k)] = true end end
 for k, v in pairs(ActiveLoadout.BodyParts) do if v then bodyStr[tostring(k)] = true end end
+for k, v in pairs(ActiveLoadout.ItemColors) do colStr[tostring(k)] = v end
 SavedConfigsMap[name] = {
 Accessories = accStr,
 AccessoryOffsets = offStr,
+ItemColors = colStr,
 Gears = gearStr,
 BodyParts = bodyStr,
 Face = ActiveLoadout.Face,
@@ -863,6 +953,7 @@ local decoded = SavedConfigsMap[name]
 if type(decoded) ~= "table" then return false end
 table.clear(ActiveLoadout.Accessories)
 table.clear(ActiveLoadout.AccessoryOffsets)
+table.clear(ActiveLoadout.ItemColors)
 table.clear(ActiveLoadout.Gears)
 table.clear(ActiveLoadout.BodyParts)
 if decoded.Accessories then
@@ -870,6 +961,12 @@ for k, v in pairs(decoded.Accessories) do if v then ActiveLoadout.Accessories[to
 end
 if decoded.AccessoryOffsets then
 for k, v in pairs(decoded.AccessoryOffsets) do ActiveLoadout.AccessoryOffsets[tonumber(k)] = tonumber(v) end
+end
+if decoded.ItemColors then
+for k, v in pairs(decoded.ItemColors) do
+local key = tonumber(k) or k
+ActiveLoadout.ItemColors[key] = v
+end
 end
 if decoded.Gears then
 for k, v in pairs(decoded.Gears) do if v then ActiveLoadout.Gears[tonumber(k)] = true end end
@@ -928,7 +1025,7 @@ task.spawn(onCharacterReady, player.Character)
 end
 player.CharacterAdded:Connect(onCharacterReady)
 -- ==========================================
--- DASHBOARD UI (CLOUD + SWOOSH "A" LOGO + ROUNDED CORNERS)
+-- DASHBOARD UI + DISCORD-STYLE COLOR PICKER POPUP
 -- ==========================================
 local Theme = {
 WindowBg = Color3.fromRGB(16, 16, 19),
@@ -962,20 +1059,365 @@ MainFrame.Position = UDim2.new(0.5, -330, 0.5, -230)
 MainFrame.BackgroundColor3 = Theme.WindowBg
 MainFrame.BorderSizePixel = 0
 MainFrame.Visible = false
-MainFrame.ClipsDescendants = true
+MainFrame.ClipsDescendants = false
 MainFrame.Parent = ScreenGui
 Instance.new("UICorner", MainFrame).CornerRadius = UDim.new(0, 11)
 local MainStroke = Instance.new("UIStroke", MainFrame)
 MainStroke.Color = Theme.Border
 MainStroke.Thickness = 1.2
--- 1. TOP WINDOW HEADER (CLOUD LEFT, SWOOSH "A" LOGO CENTER, CLOSE "✕" RIGHT)
+-- ==========================================
+-- DISCORD-STYLE FLOATING COLOR PICKER WINDOW
+-- ==========================================
+local PickerFrame = Instance.new("Frame")
+PickerFrame.Size = UDim2.new(0, 236, 0, 312)
+PickerFrame.Position = UDim2.new(1, 10, 0, 42)
+PickerFrame.BackgroundColor3 = Color3.fromRGB(24, 24, 28)
+PickerFrame.BorderSizePixel = 0
+PickerFrame.Visible = false
+PickerFrame.ZIndex = 20
+PickerFrame.Parent = MainFrame
+Instance.new("UICorner", PickerFrame).CornerRadius = UDim.new(0, 10)
+local PickerStroke = Instance.new("UIStroke", PickerFrame)
+PickerStroke.Color = Color3.fromRGB(52, 52, 62)
+PickerStroke.Thickness = 1.2
+local PickerHeader = Instance.new("TextLabel")
+PickerHeader.Size = UDim2.new(1, -40, 0, 24)
+PickerHeader.Position = UDim2.new(0, 12, 0, 6)
+PickerHeader.BackgroundTransparency = 1
+PickerHeader.Text = "Color Theme"
+PickerHeader.TextColor3 = Theme.TextPrimary
+PickerHeader.Font = Enum.Font.GothamBold
+PickerHeader.TextSize = 11
+PickerHeader.TextXAlignment = Enum.TextXAlignment.Left
+PickerHeader.ZIndex = 21
+PickerHeader.Parent = PickerFrame
+local PickerClose = Instance.new("TextButton")
+PickerClose.Size = UDim2.new(0, 20, 0, 20)
+PickerClose.Position = UDim2.new(1, -26, 0, 8)
+PickerClose.BackgroundTransparency = 1
+PickerClose.Text = "X"
+PickerClose.TextColor3 = Theme.TextMuted
+PickerClose.Font = Enum.Font.GothamBold
+PickerClose.TextSize = 11
+PickerClose.ZIndex = 21
+PickerClose.Parent = PickerFrame
+PickerClose.MouseButton1Click:Connect(function()
+PickerFrame.Visible = false
+end)
+-- 1. Верхняя градиентная полоса с 2 точками выбора (как в Discord)
+local GradPreview = Instance.new("Frame")
+GradPreview.Size = UDim2.new(1, -24, 0, 30)
+GradPreview.Position = UDim2.new(0, 12, 0, 32)
+GradPreview.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+GradPreview.BorderSizePixel = 0
+GradPreview.ZIndex = 21
+GradPreview.Parent = PickerFrame
+Instance.new("UICorner", GradPreview).CornerRadius = UDim.new(0, 6)
+local PreviewGrad = Instance.new("UIGradient", GradPreview)
+local Stop1Btn = Instance.new("TextButton")
+Stop1Btn.Size = UDim2.new(0, 20, 0, 20)
+Stop1Btn.Position = UDim2.new(0, 6, 0.5, -10)
+Stop1Btn.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+Stop1Btn.Text = ""
+Stop1Btn.ZIndex = 22
+Stop1Btn.Parent = GradPreview
+Instance.new("UICorner", Stop1Btn).CornerRadius = UDim.new(0, 4)
+local Stop1Stroke = Instance.new("UIStroke", Stop1Btn)
+Stop1Stroke.Color = Color3.fromRGB(255, 255, 255)
+Stop1Stroke.Thickness = 2
+local Stop2Btn = Instance.new("TextButton")
+Stop2Btn.Size = UDim2.new(0, 20, 0, 20)
+Stop2Btn.Position = UDim2.new(1, -26, 0.5, -10)
+Stop2Btn.BackgroundColor3 = Color3.fromRGB(50, 120, 255)
+Stop2Btn.Text = ""
+Stop2Btn.Visible = false
+Stop2Btn.ZIndex = 22
+Stop2Btn.Parent = GradPreview
+Instance.new("UICorner", Stop2Btn).CornerRadius = UDim.new(0, 4)
+local Stop2Stroke = Instance.new("UIStroke", Stop2Btn)
+Stop2Stroke.Color = Color3.fromRGB(40, 40, 48)
+Stop2Stroke.Thickness = 1.5
+-- 2. HSV Квадрат (Saturation / Value)
+local SVBox = Instance.new("TextButton")
+SVBox.Size = UDim2.new(1, -24, 0, 125)
+SVBox.Position = UDim2.new(0, 12, 0, 70)
+SVBox.BackgroundColor3 = Color3.fromRGB(255, 0, 0)
+SVBox.AutoButtonColor = false
+SVBox.Text = ""
+SVBox.ZIndex = 21
+SVBox.Parent = PickerFrame
+Instance.new("UICorner", SVBox).CornerRadius = UDim.new(0, 6)
+local SatOverlay = Instance.new("Frame")
+SatOverlay.Size = UDim2.new(1, 0, 1, 0)
+SatOverlay.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+SatOverlay.BorderSizePixel = 0
+SatOverlay.ZIndex = 22
+SatOverlay.Parent = SVBox
+Instance.new("UICorner", SatOverlay).CornerRadius = UDim.new(0, 6)
+local SatGrad = Instance.new("UIGradient", SatOverlay)
+SatGrad.Transparency = NumberSequence.new(0, 1)
+local ValOverlay = Instance.new("Frame")
+ValOverlay.Size = UDim2.new(1, 0, 1, 0)
+ValOverlay.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+ValOverlay.BorderSizePixel = 0
+ValOverlay.ZIndex = 23
+ValOverlay.Parent = SVBox
+Instance.new("UICorner", ValOverlay).CornerRadius = UDim.new(0, 6)
+local ValGrad = Instance.new("UIGradient", ValOverlay)
+ValGrad.Rotation = 90
+ValGrad.Transparency = NumberSequence.new(1, 0)
+local SVCursor = Instance.new("Frame")
+SVCursor.Size = UDim2.new(0, 12, 0, 12)
+SVCursor.AnchorPoint = Vector2.new(0.5, 0.5)
+SVCursor.Position = UDim2.new(0, 0, 0, 0)
+SVCursor.BackgroundTransparency = 1
+SVCursor.ZIndex = 24
+SVCursor.Parent = SVBox
+Instance.new("UICorner", SVCursor).CornerRadius = UDim.new(1, 0)
+local SVCursorStroke = Instance.new("UIStroke", SVCursor)
+SVCursorStroke.Color = Color3.fromRGB(255, 255, 255)
+SVCursorStroke.Thickness = 2
+-- 3. Радужная полоса Hue
+local HueBar = Instance.new("TextButton")
+HueBar.Size = UDim2.new(1, -24, 0, 14)
+HueBar.Position = UDim2.new(0, 12, 0, 203)
+HueBar.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+HueBar.AutoButtonColor = false
+HueBar.Text = ""
+HueBar.ZIndex = 21
+HueBar.Parent = PickerFrame
+Instance.new("UICorner", HueBar).CornerRadius = UDim.new(1, 0)
+local HueGrad = Instance.new("UIGradient", HueBar)
+HueGrad.Color = ColorSequence.new({
+ColorSequenceKeypoint.new(0.00, Color3.fromRGB(255, 0, 0)),
+ColorSequenceKeypoint.new(0.17, Color3.fromRGB(255, 255, 0)),
+ColorSequenceKeypoint.new(0.33, Color3.fromRGB(0, 255, 0)),
+ColorSequenceKeypoint.new(0.50, Color3.fromRGB(0, 255, 255)),
+ColorSequenceKeypoint.new(0.67, Color3.fromRGB(0, 0, 255)),
+ColorSequenceKeypoint.new(0.83, Color3.fromRGB(255, 0, 255)),
+ColorSequenceKeypoint.new(1.00, Color3.fromRGB(255, 0, 0))
+})
+local HueKnob = Instance.new("Frame")
+HueKnob.Size = UDim2.new(0, 14, 0, 14)
+HueKnob.AnchorPoint = Vector2.new(0.5, 0.5)
+HueKnob.Position = UDim2.new(0, 0, 0.5, 0)
+HueKnob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+HueKnob.ZIndex = 22
+HueKnob.Parent = HueBar
+Instance.new("UICorner", HueKnob).CornerRadius = UDim.new(1, 0)
+local HueKnobStroke = Instance.new("UIStroke", HueKnob)
+HueKnobStroke.Color = Color3.fromRGB(20, 20, 24)
+HueKnobStroke.Thickness = 2
+-- 4. Поле HEX + квадратик цвета
+local HexRow = Instance.new("Frame")
+HexRow.Size = UDim2.new(1, -24, 0, 28)
+HexRow.Position = UDim2.new(0, 12, 0, 225)
+HexRow.BackgroundColor3 = Color3.fromRGB(32, 32, 38)
+HexRow.BorderSizePixel = 0
+HexRow.ZIndex = 21
+HexRow.Parent = PickerFrame
+Instance.new("UICorner", HexRow).CornerRadius = UDim.new(0, 6)
+local HexSwatch = Instance.new("Frame")
+HexSwatch.Size = UDim2.new(0, 18, 0, 18)
+HexSwatch.Position = UDim2.new(0, 6, 0.5, -9)
+HexSwatch.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+HexSwatch.ZIndex = 22
+HexSwatch.Parent = HexRow
+Instance.new("UICorner", HexSwatch).CornerRadius = UDim.new(0, 4)
+local HexInput = Instance.new("TextBox")
+HexInput.Size = UDim2.new(1, -34, 1, 0)
+HexInput.Position = UDim2.new(0, 30, 0, 0)
+HexInput.BackgroundTransparency = 1
+HexInput.Text = "#FFFFFF"
+HexInput.TextColor3 = Theme.TextPrimary
+HexInput.Font = Enum.Font.GothamBold
+HexInput.TextSize = 11
+HexInput.TextXAlignment = Enum.TextXAlignment.Left
+HexInput.ClearTextOnFocus = false
+HexInput.ZIndex = 22
+HexInput.Parent = HexRow
+-- 5. Кнопки "+ Добавление цвета" (2-й цвет) и "Default"
+local AddColorBtn = Instance.new("TextButton")
+AddColorBtn.Size = UDim2.new(0.62, -14, 0, 26)
+AddColorBtn.Position = UDim2.new(0, 12, 0, 261)
+AddColorBtn.BackgroundColor3 = Color3.fromRGB(38, 38, 46)
+AddColorBtn.Text = "+ Add 2nd Color"
+AddColorBtn.TextColor3 = Theme.TextPrimary
+AddColorBtn.Font = Enum.Font.GothamBold
+AddColorBtn.TextSize = 10
+AddColorBtn.ZIndex = 21
+AddColorBtn.Parent = PickerFrame
+Instance.new("UICorner", AddColorBtn).CornerRadius = UDim.new(0, 6)
+local ResetDefaultColorBtn = Instance.new("TextButton")
+ResetDefaultColorBtn.Size = UDim2.new(0.38, -14, 0, 26)
+ResetDefaultColorBtn.Position = UDim2.new(0.62, 2, 0, 261)
+ResetDefaultColorBtn.BackgroundColor3 = Theme.DangerBg
+ResetDefaultColorBtn.Text = "Default"
+ResetDefaultColorBtn.TextColor3 = Theme.DangerText
+ResetDefaultColorBtn.Font = Enum.Font.GothamBold
+ResetDefaultColorBtn.TextSize = 10
+ResetDefaultColorBtn.ZIndex = 21
+ResetDefaultColorBtn.Parent = PickerFrame
+Instance.new("UICorner", ResetDefaultColorBtn).CornerRadius = UDim.new(0, 6)
+-- Логика работы палитры Discord
+local PickerState = {
+TargetKey = nil,
+ActiveStop = 1,
+H = 0,
+S = 0,
+V = 1
+}
+local function syncPickerVisuals()
+if not PickerState.TargetKey then return end
+local cfg = ActiveLoadout.ItemColors[PickerState.TargetKey]
+if not cfg then
+cfg = {c1 = "#FFFFFF", c2 = "#3278FF", twoColor = false}
+ActiveLoadout.ItemColors[PickerState.TargetKey] = cfg
+end
+local col1 = hexToColor3(cfg.c1)
+local col2 = cfg.twoColor and hexToColor3(cfg.c2) or col1
+Stop1Btn.BackgroundColor3 = col1
+Stop2Btn.Visible = cfg.twoColor
+Stop2Btn.BackgroundColor3 = col2
+PreviewGrad.Color = ColorSequence.new(col1, col2)
+if cfg.twoColor then
+AddColorBtn.Text = "- Remove 2nd"
+AddColorBtn.BackgroundColor3 = Color3.fromRGB(45, 75, 55)
+else
+AddColorBtn.Text = "+ Add 2nd Color"
+AddColorBtn.BackgroundColor3 = Color3.fromRGB(38, 38, 46)
+end
+Stop1Stroke.Color = (PickerState.ActiveStop == 1) and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(45, 45, 55)
+Stop2Stroke.Color = (PickerState.ActiveStop == 2) and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(45, 45, 55)
+local activeCol = (PickerState.ActiveStop == 2 and cfg.twoColor) and col2 or col1
+local h, s, v = activeCol:ToHSV()
+PickerState.H, PickerState.S, PickerState.V = h, s, v
+SVBox.BackgroundColor3 = Color3.fromHSV(h, 1, 1)
+SVCursor.Position = UDim2.new(s, 0, 1 - v, 0)
+HueKnob.Position = UDim2.new(h, 0, 0.5, 0)
+HexSwatch.BackgroundColor3 = activeCol
+HexInput.Text = color3ToHex(activeCol)
+end
+local function applyPickerColorChange()
+if not PickerState.TargetKey then return end
+local cfg = ActiveLoadout.ItemColors[PickerState.TargetKey]
+if not cfg then return end
+local newCol = Color3.fromHSV(PickerState.H, PickerState.S, PickerState.V)
+local hex = color3ToHex(newCol)
+if PickerState.ActiveStop == 2 and cfg.twoColor then
+cfg.c2 = hex
+else
+cfg.c1 = hex
+end
+syncPickerVisuals()
+rebuildLoadout()
+end
+local draggingSV, draggingHue = false, false
+local function updateSVFromMouse(pos)
+local relX = math.clamp((pos.X - SVBox.AbsolutePosition.X) / SVBox.AbsoluteSize.X, 0, 1)
+local relY = math.clamp((pos.Y - SVBox.AbsolutePosition.Y) / SVBox.AbsoluteSize.Y, 0, 1)
+PickerState.S = relX
+PickerState.V = 1 - relY
+applyPickerColorChange()
+end
+local function updateHueFromMouse(pos)
+local relX = math.clamp((pos.X - HueBar.AbsolutePosition.X) / HueBar.AbsoluteSize.X, 0, 1)
+PickerState.H = relX
+applyPickerColorChange()
+end
+SVBox.InputBegan:Connect(function(input)
+if input.UserInputType == Enum.UserInputType.MouseButton1 then
+draggingSV = true
+updateSVFromMouse(input.Position)
+end
+end)
+HueBar.InputBegan:Connect(function(input)
+if input.UserInputType == Enum.UserInputType.MouseButton1 then
+draggingHue = true
+updateHueFromMouse(input.Position)
+end
+end)
+UserInputService.InputChanged:Connect(function(input)
+if input.UserInputType == Enum.UserInputType.MouseMovement then
+if draggingSV then updateSVFromMouse(input.Position) end
+if draggingHue then updateHueFromMouse(input.Position) end
+end
+end)
+UserInputService.InputEnded:Connect(function(input)
+if input.UserInputType == Enum.UserInputType.MouseButton1 then
+draggingSV = false
+draggingHue = false
+end
+end)
+Stop1Btn.MouseButton1Click:Connect(function()
+PickerState.ActiveStop = 1
+syncPickerVisuals()
+end)
+Stop2Btn.MouseButton1Click:Connect(function()
+PickerState.ActiveStop = 2
+syncPickerVisuals()
+end)
+AddColorBtn.MouseButton1Click:Connect(function()
+if not PickerState.TargetKey then return end
+local cfg = ActiveLoadout.ItemColors[PickerState.TargetKey]
+if not cfg then return end
+cfg.twoColor = not cfg.twoColor
+PickerState.ActiveStop = cfg.twoColor and 2 or 1
+syncPickerVisuals()
+rebuildLoadout()
+if renderTab then renderTab() end
+end)
+ResetDefaultColorBtn.MouseButton1Click:Connect(function()
+if not PickerState.TargetKey then return end
+ActiveLoadout.ItemColors[PickerState.TargetKey] = nil
+PickerFrame.Visible = false
+rebuildLoadout()
+if renderTab then renderTab() end
+end)
+HexInput.FocusLost:Connect(function()
+if not PickerState.TargetKey then return end
+local clean = HexInput.Text:gsub("[^%x]", "")
+if #clean == 6 then
+local cfg = ActiveLoadout.ItemColors[PickerState.TargetKey]
+if cfg then
+if PickerState.ActiveStop == 2 and cfg.twoColor then
+cfg.c2 = "#" .. clean:upper()
+else
+cfg.c1 = "#" .. clean:upper()
+end
+syncPickerVisuals()
+rebuildLoadout()
+if renderTab then renderTab() end
+end
+else
+syncPickerVisuals()
+end
+end)
+local function openDiscordPickerFor(key, itemTitle)
+if PickerFrame.Visible and PickerState.TargetKey == key then
+PickerFrame.Visible = false
+return
+end
+PickerState.TargetKey = key
+PickerState.ActiveStop = 1
+PickerHeader.Text = tostring(itemTitle or "Color Theme")
+if not ActiveLoadout.ItemColors[key] then
+ActiveLoadout.ItemColors[key] = {c1 = "#FFFFFF", c2 = "#3278FF", twoColor = false}
+rebuildLoadout()
+end
+syncPickerVisuals()
+PickerFrame.Visible = true
+if renderTab then renderTab() end
+end
+-- ==========================================
+-- 1. TOP WINDOW HEADER
+-- ==========================================
 local TitleBar = Instance.new("Frame")
 TitleBar.Size = UDim2.new(1, 0, 0, 34)
 TitleBar.BackgroundColor3 = Theme.TitleBarBg
 TitleBar.BorderSizePixel = 0
 TitleBar.Parent = MainFrame
 Instance.new("UICorner", TitleBar).CornerRadius = UDim.new(0, 11)
--- Перекрываем нижние скругления TitleBar, чтобы стык с NavBar был ровным
 local TitleBottomPatch = Instance.new("Frame")
 TitleBottomPatch.Size = UDim2.new(1, 0, 0, 12)
 TitleBottomPatch.Position = UDim2.new(0, 0, 1, -12)
@@ -989,31 +1431,6 @@ TitleDivider.BackgroundColor3 = Theme.Border
 TitleDivider.BorderSizePixel = 0
 TitleDivider.ZIndex = 3
 TitleDivider.Parent = TitleBar
--- Иконка облака слева
---- 1. TOP WINDOW HEADER (CLOUD LEFT, LOGO CENTER, CLOSE RIGHT)
-local TitleBar = Instance.new("Frame")
-TitleBar.Size = UDim2.new(1, 0, 0, 34)
-TitleBar.BackgroundColor3 = Theme.TitleBarBg
-TitleBar.BorderSizePixel = 0
-TitleBar.Parent = MainFrame
-Instance.new("UICorner", TitleBar).CornerRadius = UDim.new(0, 11)
-
-local TitleBottomPatch = Instance.new("Frame")
-TitleBottomPatch.Size = UDim2.new(1, 0, 0, 12)
-TitleBottomPatch.Position = UDim2.new(0, 0, 1, -12)
-TitleBottomPatch.BackgroundColor3 = Theme.TitleBarBg
-TitleBottomPatch.BorderSizePixel = 0
-TitleBottomPatch.Parent = TitleBar
-
-local TitleDivider = Instance.new("Frame")
-TitleDivider.Size = UDim2.new(1, 0, 0, 1)
-TitleDivider.Position = UDim2.new(0, 0, 1, 0)
-TitleDivider.BackgroundColor3 = Theme.Border
-TitleDivider.BorderSizePixel = 0
-TitleDivider.ZIndex = 3
-TitleDivider.Parent = TitleBar
-
--- Белое облако слева
 local CloudImg = Instance.new("ImageLabel")
 CloudImg.Size = UDim2.new(0, 20, 0, 20)
 CloudImg.Position = UDim2.new(0, 12, 0.5, -10)
@@ -1023,13 +1440,8 @@ CloudImg.ImageColor3 = Color3.fromRGB(235, 235, 242)
 CloudImg.ScaleType = Enum.ScaleType.Fit
 CloudImg.ZIndex = 4
 CloudImg.Parent = TitleBar
-
--- Твой логотип logo.png по центру (без обрезки ссылки)
-local p1 = "https://githubusercontent.com"
-local p2 = "xivivideqq-ai/avatar-changer/"
-local p3 = "main/logo.png"
-local LOGO_URL = p1 .. p2 .. p3
-
+local host = table.concat({"https://", "raw.", "github", "usercontent", ".com/"})
+local LOGO_URL = host .. "xivivideqq-ai/avatar-changer/main/logo.png"
 local LogoImg = Instance.new("ImageLabel")
 LogoImg.Size = UDim2.new(0, 22, 0, 22)
 LogoImg.Position = UDim2.new(0.5, -11, 0.5, -11)
@@ -1037,7 +1449,6 @@ LogoImg.BackgroundTransparency = 1
 LogoImg.ScaleType = Enum.ScaleType.Fit
 LogoImg.ZIndex = 4
 LogoImg.Parent = TitleBar
-
 local FallbackLogo = Instance.new("TextLabel")
 FallbackLogo.Size = UDim2.new(1, 0, 1, 0)
 FallbackLogo.BackgroundTransparency = 1
@@ -1047,22 +1458,19 @@ FallbackLogo.Font = Enum.Font.GothamBlack
 FallbackLogo.TextSize = 16
 FallbackLogo.ZIndex = 4
 FallbackLogo.Parent = LogoImg
-
 task.spawn(function()
-    if getcustomasset and writefile then
-        local fileName = "AvatarHub_Logo_v4.png"
-        local ok, imgData = pcall(function()
-            return game:HttpGet(LOGO_URL)
-        end)
-        if ok and imgData and #imgData > 200 then
-            writefile(fileName, imgData)
-            LogoImg.Image = getcustomasset(fileName)
-            FallbackLogo.Visible = false
-        end
-    end
+if getcustomasset and writefile then
+local fileName = "AvatarHub_Logo_v7.png"
+local ok, imgData = pcall(function()
+return game:HttpGet(LOGO_URL)
 end)
-
--- Компактный крестик справа
+if ok and type(imgData) == "string" and imgData:sub(1, 4) == "\137PNG" then
+writefile(fileName, imgData)
+LogoImg.Image = getcustomasset(fileName)
+FallbackLogo.Visible = false
+end
+end
+end)
 local CloseBtn = Instance.new("TextButton")
 CloseBtn.Size = UDim2.new(0, 20, 0, 20)
 CloseBtn.Position = UDim2.new(1, -28, 0.5, -10)
@@ -1070,7 +1478,6 @@ CloseBtn.BackgroundTransparency = 1
 CloseBtn.Text = ""
 CloseBtn.ZIndex = 3
 CloseBtn.Parent = TitleBar
-
 local Line1 = Instance.new("Frame")
 Line1.Size = UDim2.new(0, 11, 0, 2)
 Line1.Position = UDim2.new(0.5, -5, 0.5, -1)
@@ -1080,7 +1487,6 @@ Line1.BorderSizePixel = 0
 Line1.ZIndex = 4
 Line1.Parent = CloseBtn
 Instance.new("UICorner", Line1).CornerRadius = UDim.new(1, 0)
-
 local Line2 = Instance.new("Frame")
 Line2.Size = UDim2.new(0, 11, 0, 2)
 Line2.Position = UDim2.new(0.5, -5, 0.5, -1)
@@ -1090,12 +1496,10 @@ Line2.BorderSizePixel = 0
 Line2.ZIndex = 4
 Line2.Parent = CloseBtn
 Instance.new("UICorner", Line2).CornerRadius = UDim.new(1, 0)
-
 CloseBtn.MouseButton1Click:Connect(function()
-    MainFrame.Visible = false
+MainFrame.Visible = false
 end)
-
--- 2. NAVIGATION TAB BAR (UNDER TITLE BAR)
+-- 2. NAVIGATION TAB BAR
 local NavBar = Instance.new("Frame")
 NavBar.Size = UDim2.new(1, 0, 0, 40)
 NavBar.Position = UDim2.new(0, 0, 0, 35)
@@ -1118,7 +1522,6 @@ TabLayout.FillDirection = Enum.FillDirection.Horizontal
 TabLayout.VerticalAlignment = Enum.VerticalAlignment.Center
 TabLayout.Padding = UDim.new(0, 5)
 TabLayout.Parent = TabStrip
--- Профиль пользователя справа в панели вкладок
 local ProfileBox = Instance.new("Frame")
 ProfileBox.Size = UDim2.new(0, 138, 0, 28)
 ProfileBox.Position = UDim2.new(1, -150, 0.5, -14)
@@ -1212,7 +1615,7 @@ ContentPad.PaddingTop = UDim.new(0, 1)
 ContentPad.PaddingLeft = UDim.new(0, 1)
 ContentPad.PaddingRight = UDim.new(0, 4)
 ContentPad.Parent = ContentScroll
--- 5. BOTTOM STATUS BAR (ROUNDED CORNERS + DRAGGABLE)
+-- 5. BOTTOM STATUS BAR
 local BottomBar = Instance.new("Frame")
 BottomBar.Size = UDim2.new(1, 0, 0, 32)
 BottomBar.Position = UDim2.new(0, 0, 1, -32)
@@ -1236,7 +1639,7 @@ local StatsLbl = Instance.new("TextLabel")
 StatsLbl.Size = UDim2.new(0, 320, 1, 0)
 StatsLbl.Position = UDim2.new(0, 14, 0, 0)
 StatsLbl.BackgroundTransparency = 1
-StatsLbl.Text = "Avg. Ping: 0 ms   FPS: 60   Version: 2.0.2"
+StatsLbl.Text = "Avg. Ping: 0 ms   FPS: 60   Version: 2.2.0"
 StatsLbl.TextColor3 = Theme.TextMuted
 StatsLbl.Font = Enum.Font.GothamMedium
 StatsLbl.TextSize = 10
@@ -1257,7 +1660,7 @@ local ping = 0
 pcall(function()
 ping = math.floor(Stats.Network.ServerStatsItem["Data Ping"]:GetValue())
 end)
-StatsLbl.Text = string.format("Avg. Ping: %d ms   FPS: %d   Version: 2.0.2", ping, fps)
+StatsLbl.Text = string.format("Avg. Ping: %d ms   FPS: %d   Version: 2.2.0", ping, fps)
 end
 end)
 end)
@@ -1311,6 +1714,7 @@ local currentTab = "Accessories"
 ResetBtn.MouseButton1Click:Connect(function()
 table.clear(ActiveLoadout.Accessories)
 table.clear(ActiveLoadout.AccessoryOffsets)
+table.clear(ActiveLoadout.ItemColors)
 table.clear(ActiveLoadout.Gears)
 table.clear(ActiveLoadout.BodyParts)
 ActiveLoadout.Face = nil
@@ -1318,10 +1722,10 @@ ActiveLoadout.Korblox = false
 ActiveLoadout.Headless = false
 ActiveLoadout.Shirt = nil
 ActiveLoadout.Pants = nil
+PickerFrame.Visible = false
 rebuildLoadout()
 if renderTab then renderTab() end
 end)
--- Перетаскивание окна за верхнюю шапку, панель вкладок, низ и бока
 local function makeDraggable(dragTarget, moveTarget)
 local dragging, dragStart, startPos
 dragTarget.InputBegan:Connect(function(input)
@@ -1345,7 +1749,7 @@ makeDraggable(MainFrame, MainFrame)
 makeDraggable(TitleBar, MainFrame)
 makeDraggable(NavBar, MainFrame)
 makeDraggable(BottomBar, MainFrame)
-local function createCard(title, subInfo, isEquipped, isLoading, onClick, itemIdForHeight, onDeleteCustom)
+local function createCard(title, subInfo, isEquipped, isLoading, onClick, itemIdForHeight, onDeleteCustom, colorKey)
 local row = Instance.new("Frame")
 row.Size = UDim2.new(1, 0, 0, 42)
 row.BackgroundColor3 = isEquipped and Theme.CardActiveBg or Theme.CardBg
@@ -1357,6 +1761,7 @@ stroke.Color = isEquipped and Theme.BorderActive or Theme.Border
 stroke.Thickness = 1
 local rightReserved = 92
 if isEquipped and itemIdForHeight then rightReserved = rightReserved + 96 end
+if isEquipped and colorKey ~= nil then rightReserved = rightReserved + 60 end
 if onDeleteCustom then rightReserved = rightReserved + 32 end
 local clickArea = Instance.new("TextButton")
 clickArea.Size = UDim2.new(1, -rightReserved, 1, 0)
@@ -1414,6 +1819,34 @@ badgeBtn.Parent = row
 Instance.new("UICorner", badgeBtn).CornerRadius = UDim.new(0, 5)
 badgeBtn.MouseButton1Click:Connect(onClick)
 cursorX = cursorX - 82
+if isEquipped and colorKey ~= nil then
+local existingColor = ActiveLoadout.ItemColors[colorKey]
+local colorBtn = Instance.new("TextButton")
+colorBtn.Size = UDim2.new(0, 52, 0, 24)
+colorBtn.Position = UDim2.new(1, cursorX - 52, 0.5, -12)
+colorBtn.BackgroundColor3 = existingColor and hexToColor3(existingColor.c1) or Theme.BtnPrimary
+colorBtn.Text = "Color"
+colorBtn.TextColor3 = Theme.TextPrimary
+colorBtn.Font = Enum.Font.GothamBold
+colorBtn.TextSize = 10
+colorBtn.Parent = row
+Instance.new("UICorner", colorBtn).CornerRadius = UDim.new(0, 5)
+Instance.new("UIStroke", colorBtn).Color = (PickerFrame.Visible and PickerState.TargetKey == colorKey) and Theme.AccentGreen or Theme.BorderActive
+if existingColor then
+local c1 = hexToColor3(existingColor.c1)
+if (c1.R + c1.G + c1.B) > 2.1 then
+colorBtn.TextColor3 = Color3.fromRGB(16, 16, 18)
+end
+if existingColor.twoColor then
+local g = Instance.new("UIGradient", colorBtn)
+g.Color = ColorSequence.new(c1, hexToColor3(existingColor.c2))
+end
+end
+colorBtn.MouseButton1Click:Connect(function()
+openDiscordPickerFor(colorKey, title)
+end)
+cursorX = cursorX - 58
+end
 if isEquipped and itemIdForHeight then
 local currentY = ActiveLoadout.AccessoryOffsets[itemIdForHeight] or 0
 local upBtn = Instance.new("TextButton")
@@ -1549,9 +1982,12 @@ local eq = ActiveLoadout.Accessories[item.ID] == true
 local loading = LoadingAssets[item.ID] == true
 createCard(item.Name, "ID: " .. item.ID, eq, loading, function()
 ActiveLoadout.Accessories[item.ID] = not eq
+if not ActiveLoadout.Accessories[item.ID] and PickerState.TargetKey == item.ID then
+PickerFrame.Visible = false
+end
 rebuildLoadout()
 renderTab()
-end, item.ID, nil)
+end, item.ID, nil, item.ID)
 end
 elseif currentTab == "Gears" then
 SectionHeader.Text = "CLASSIC GEARS"
@@ -1560,9 +1996,12 @@ local eq = ActiveLoadout.Gears[item.ID] == true
 local loading = LoadingAssets[item.ID] == true
 createCard(item.Name, "ID: " .. item.ID, eq, loading, function()
 ActiveLoadout.Gears[item.ID] = not eq
+if not ActiveLoadout.Gears[item.ID] and PickerState.TargetKey == item.ID then
+PickerFrame.Visible = false
+end
 rebuildLoadout()
 renderTab()
-end, nil, nil)
+end, nil, nil, item.ID)
 end
 elseif currentTab == "Added" then
 SectionHeader.Text = "CUSTOM ADDED (" .. #CustomItemsList .. ")"
@@ -1579,6 +2018,7 @@ else
 for _, item in ipairs(CustomItemsList) do
 local isEq = false
 local isAcc = (item.Type == "Accessory")
+local canColor = (isAcc or item.Type == "Gear" or item.Type == "BodyPart")
 local loading = (LoadingAssets[item.ID] == true) or (LoadingBodyParts[item.ID] == true)
 if isAcc then
 isEq = ActiveLoadout.Accessories[item.ID] == true
@@ -1612,6 +2052,7 @@ ActiveLoadout.Shirt = isEq and nil or item.ID
 elseif item.Type == "Pants" then
 ActiveLoadout.Pants = isEq and nil or item.ID
 end
+if PickerState.TargetKey == item.ID then PickerFrame.Visible = false end
 rebuildLoadout()
 renderTab()
 end,
@@ -1630,10 +2071,13 @@ ActiveLoadout.Shirt = nil
 elseif item.Type == "Pants" and ActiveLoadout.Pants == item.ID then
 ActiveLoadout.Pants = nil
 end
+ActiveLoadout.ItemColors[item.ID] = nil
+if PickerState.TargetKey == item.ID then PickerFrame.Visible = false end
 removeCustomItem(item.ID)
 rebuildLoadout()
 renderTab()
-end
+end,
+canColor and item.ID or nil
 )
 end
 end
@@ -1641,11 +2085,15 @@ elseif currentTab == "Special" then
 SectionHeader.Text = "KORBLOX & HEADLESS"
 for _, item in ipairs(Catalog.Special) do
 local eq = ActiveLoadout[item.Key] == true
+local cKey = (item.Key == "Korblox") and "Korblox" or nil
 createCard(item.Name, nil, eq, false, function()
 ActiveLoadout[item.Key] = not eq
+if not ActiveLoadout[item.Key] and PickerState.TargetKey == cKey then
+PickerFrame.Visible = false
+end
 rebuildLoadout()
 renderTab()
-end, nil, nil)
+end, nil, nil, cKey)
 end
 elseif currentTab == "Clothing" then
 SectionHeader.Text = "CLOTHING"
@@ -1677,7 +2125,7 @@ rebuildLoadout()
 renderTab()
 end)
 renderTab()
-end, nil, nil)
+end, nil, nil, nil)
 end
 elseif currentTab == "Configs" then
 SectionHeader.Text = "SAVED CONFIGS"
