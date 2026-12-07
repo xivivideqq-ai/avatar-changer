@@ -1849,7 +1849,7 @@ local tabs = {
 {Key = "Accessories", Label = "Accessories", Width = 78},
 {Key = "Gears", Label = "Gear", Width = 46},
 {Key = "Body", Label = "Body", Width = 46},
-{Key = "Special", Label = "Special", Width = 56},
+{Key = "Special", Label = "Exclusive", Width = 56},
 {Key = "Clothing", Label = "Clothing", Width = 62},
 {Key = "Configs", Label = "Configs", Width = 58},
 }
